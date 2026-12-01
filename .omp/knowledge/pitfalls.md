@@ -250,7 +250,7 @@
 另见 AGENTS.md §4：插件页面脚本只经浏览器 `userScripts` API 执行。
 
 - **远程下载接管与管理 API 独立门控**：迁移部署可保留接管而关闭管理 API；`/api/v1/info` 返回 404 仅表示无法验证管理 API 和密钥，不能据此禁用接管，也不能报告完整验证成功。列表端点返回 404 时提示宿主开关和反代路由；单个任务的 DELETE 返回 404 也可能只是任务已不存在 → `fluxDown/utils/remote-server.ts`、`fluxDown/background/messages.ts`。
-- **plugin 层嗅探规则只经本机 NMH 下发，远程模式（连 NAS）与 Android 收不到**：`fetchSniffRules` 只走 `nmhCall`，`remote-server.ts` 无规则接口，`probeCapabilities` 对远程 / Android 直接返回离线能力；YouTube 插件的 `ignore-googlevideo` 因此失效，播放器浮钮把 `googlevideo.com/videoplayback`（UMP 流，`application/vnd.yt-ump`）交给 NAS，存成 31 字节的「已完成」mp4。站点必需的规则要进规则仓 `rules/official/`（随包快照对所有连接方式生效）→ `fluxdown-sniff-rules/rules/official/youtube.json`（`official.youtube.{ignore-googlevideo,watch-page}`）；引擎兜底拒收 UMP → `native/engine/src/downloader.rs::is_youtube_stream_fragment`。
+- **plugin 层嗅探规则只经本机 NMH 下发，远程模式（连 NAS）与 Android 收不到**：`fetchSniffRules` 只走 `nmhCall`，`remote-server.ts` 无规则接口，`probeCapabilities` 对远程 / Android 直接返回离线能力；YouTube 插件的 `ignore-googlevideo` 因此失效，播放器浮钮把 `googlevideo.com/videoplayback`（UMP 流，`application/vnd.yt-ump`）交给 NAS，存成 31 字节的「已完成」mp4。站点必需的规则要进官方包（随包快照对所有连接方式生效）→ FluxCloud 官方规则集 `youtube`（`official.youtube.{ignore-googlevideo,watch-page}`，由归档规则仓 `rules/official/youtube.json` 导入），改后 `sync-cloud.ts seed` 刷新扩展快照；引擎兜底拒收 UMP → `native/engine/src/downloader.rs::is_youtube_stream_fragment`。
 
 - **表单 POST 的 method / body 不得经重定向回退到下载 URL**：表单 POST 经 301 / 302 / 303 跳到直链后浏览器改发 GET，旧逻辑按 `originalUrl` 回查请求事务，把跳转前的 POST 体安到直链上；`file.xiecdn.com` 这类 CDN 对 POST 直接断连（`connection closed before message completed`），而 POST 任务恢复被引擎拒绝，任务必失败（0.6.0 靠改发 GET 的自动重试掩盖）。只认下载 URL 自身的记录，307 / 308 由 `onBeforeRedirect` 把事务带到目标 URL → `fluxDown/background/request-record.ts::carryAcrossRedirect`。
 - **共享 NMH 端口是一问一答串行的，队首卡死必须断开换新端口，但「排在合法慢请求后面而超时」不得回收**：中继与 agent 连接串行，队首卡住后排队请求全部超时，原先超时不换端口会让任务面板与能力探测一直「未连接」直到 SW 重启；旧端口迟到的断开事件也不得波及新端口 → `fluxDown/utils/nmh-shared.ts::createSharedChannel`、回归 `fluxDown/utils/nmh-shared.test.ts`（三条用例：队首卡死回收 / 慢请求之后不回收 / 迟到断开不波及新端口）。
@@ -310,6 +310,10 @@
 - **`.searchable` 的 `placement` 必须恒定**：动态切换会在输入中丢焦点 → `mobile/FluxDown/FluxDown/Features/Downloads/DownloadsListScreen.swift`。
 - **本机主机是进程级单例，多个会话共享**：测试里两个场景必须串行（`@Suite(.serialized)`）；仅用于发 RPC 的会话要把 `signals` 流读干净，否则快照 / 事件在会话存活期间无限堆积 → `mobile/FluxDown/FluxKit/Tests/FluxBridgeTests/LocalHostSmokeTests.swift`、`mobile/FluxDown/FluxDown/Features/Devices/HostPairingFlow.swift`。
 - **build-core.sh 失败时旧的 xcframework / Swift 绑定原样留着，Xcode 报的是绑定陈旧（如 `Mapping.swift` 找不到新 DTO 字段 `urlPattern`），根因在 Rust 交叉编译**：先看 build-core.sh 的输出。`libc` 钉在 `native/engine/Cargo.toml`；CI `ios-core` 按两种 flavor 做 `aarch64-apple-ios` check，`cargo update` 抬版本会在合入前失败 → `native/engine/Cargo.toml`（libc 注释）、`.github/workflows/ci.yml::ios-core`。
+
+## FluxCloud（同级仓）
+
+- **Postgres `ON CONFLICT … DO UPDATE SET col = col + n` 的列名必须带表名，SQLite 单测测不出**：裸列名在 PG 与 `EXCLUDED` 歧义（`column reference "visits" is ambiguous`），SQLite 照常通过；合作链接来源统计上线后每次上报 500、计数恒为 0（且 500 前已占 30 分钟计数窗口，之后的访问只回落地页不计数，表象是「访问了数字不变」）。sea-query 写 `Expr::col((Entity, Column)).add(n)`，不写 `Expr::col(Column)`；新增或改动 upsert 自增必须跑对应 `postgres_*` 冒烟（`FLUXCLOUD_TEST_PG_URL=… cargo test -p fluxcloud-server postgres_ -- --ignored`）→ `FluxCloud/server/crates/server/src/site_traffic.rs::bump_daily`、回归 `postgres_traffic_concurrent_hits_are_counted_exactly`。线上排查：cloud 日志只写「数据库错误」，真实 SQL 错误看 PG 容器日志（`docker logs 1Panel-postgresql-UnJJ`）。
 
 ## 构建与发布
 
