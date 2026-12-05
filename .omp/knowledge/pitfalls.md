@@ -18,7 +18,8 @@
 - **保留成品不等于保留所有残片**：仅删记录可清理有归属的未完成数据，但不得仅凭候选名清盘；同批中其他任务的认领也保护路径。BT 暂存只能按任务 ID 清理，已完成任务未发布的暂存数据应保留 → 回归 `record_only_delete_cleans_owned_partials_and_keeps_outputs`。
 - **同名残片不能证明任务曾启动**：「仅删记录」可能留下已预分配到全长的残片；同名新任务只看自己的 DB 进度或协议断点，防止单流把别人的满尺寸残片直接当成成品 → `download_manager.rs::never_started`、回归 `never_started_task_does_not_resume_another_tasks_partial`。
 - **候选名不是残片归属**：单删和批删都要凭同一查询中的任务状态、下载进度或任务 ID 绑定的断点判断能否清盘。未起跑的同名任务必须保留别人的残片，普通启动也要避让在用路径 → `db.rs::load_cleanup_task` / `load_deletion_facts`，回归 `never_started_task_deletion_preserves_another_tasks_partial`、`never_started_task_start_preserves_a_running_download`。
-- **成品、主残片、独立音轨分开认领**：旧完成状态不能证明当前 `.fdownloading` 归属；HLS/DASH 类型也不能证明存在独立音轨。删除前查实际音轨名的登记和占用；HTTP 单流开盘即登记残片，避免 0 字节残片被当成外来文件 → `download_manager.rs::{owns_main_partial,audio_cleanup_paths}`、`output.rs::{reserve_audio_partial,publish_audio}`；回归 `missing_file_restart_preserves_a_running_download`、`hls_delete_only_removes_registered_audio_outputs`、`zero_byte_single_stream_partial_is_deleted`。
+- **成品、主残片、独立音轨分开认领**：旧完成状态不能证明当前 `.fdownloading` 归属；HLS/DASH 类型也不能证明存在独立音轨。删除前查实际音轨名的登记和占用 → `download_manager.rs::{owns_main_partial,audio_cleanup_paths}`、`output.rs::{reserve_audio_partial,publish_audio}`。
+- **HTTP / FTP 单流首字节前失败不能占名（#1340）**：全新下载收到数据才创建 `.fdownloading`；成功的空响应仍须生成空成品。不要按长度扫删旧文件。落点 `downloader.rs::download_single_once`、`ftp_downloader.rs::ftp_download_single`，回归 `single_stream_failure_before_first_byte_leaves_no_partial_and_name_is_reusable`、`refused_retr_leaves_no_temp_file`。
 - **HLS 批删要先停写、再读计划、最后清盘**：停写信号只阻止定稿，不能顺手删除已录数据或断点，否则读计划失败时会保留任务记录却丢掉内容 → `hls_downloader.rs::run_live_recording`、回归 `hls_live_batch_delete_plan_failure_preserves_recording`。
 
 - **组件 Release 回退以可用资产为准，不以 HTTP 200 为准**：yt-dlp 列表和安装共用平台二进制与校验资产检查；所有来源失败时保留各来源的错误，避免官网缓存缺 tag 掩盖直连 403 → `native/engine/src/components/{mod.rs,ytdlp.rs}`，回归 `unusable_mirror_falls_back_to_installable_windows_versions`、`github_403_uses_only_the_requested_cached_ytdlp_release`。
@@ -302,6 +303,7 @@
 - **链接文件名百分号解码的 UTF-8 转换须双向严格**：Kotlin 默认编码会把未配对的 UTF-16 代理项换成 `?`，默认解码会把无效的 `%XX` 字节序列换成 `�`。输入或解码结果无效时保留原字符串 → `mobile/Android/app/.../feature/newtask/LinkParser.kt::decode`、`TaskInfoExportTest`。
 - **真模糊玻璃面采样的背景源必须不透明**：页面级 `fluxBackdropSource` 常只录透明的列表（画布 / 颗粒在壳层），模糊副本透明处会让下方清晰文字透过玻璃显出来；推入页内的玻璃面又拿不到舞台级源（壳层对页面内容提供 null 防 RenderNode 环），不自建页面级源就静默退化为实色。`GlassNode` 在副本下先垫 `canvas`；推入页浮层自建源并只对浮层提供 `LocalFluxBackdrop` → `mobile/Android/fluxui/src/main/java/com/fluxdown/fluxui/material/FluxGlass.kt::GlassNode.draw`、`app/.../feature/rss/RssItemsScreen.kt`（选择坞）、`feature/downloads/DownloadsScreen.kt`（`listBackdrop`）。
 - **冷启动的设备外观偏好只在 Activity 组合根等待**：控件各自给 DataStore 初值会短暂显示错误单位；分别隐藏控件又会导致布局跳变。`app/.../shell/AppRoot.kt::FluxAppRoot` 用 `OnPreDrawListener` 推迟首帧绘制，加载后通过 `LocalAppearance` 给页面和弹层提供同一个非空快照。偏好流必须发出首个快照或报错，不可吞掉读取错误后无值结束，否则首帧不会绘制。
+- **任务图块图标要读分类的 `icon`，不能按内置类型写死**：`custom_categories` 里内置分类的图标同样可改，旧 `tileIcon` 对内置分类走 `fileTileIcon(builtinType)`、自定义只映射 7 个名字，用户在编辑器改完图标后设置页已变、任务行 / 详情 / 搜索仍是旧图标。图块与设置页、新建面板共用 `ui/TaskVisuals.kt::categoryIcon` 一张 wire 名表；仅无分类、或 BT 任务落在仍为默认 `file` 的 other 时用 magnet → `mobile/Android/app/src/main/java/com/fluxdown/app/ui/TaskVisuals.kt::tileIcon`（回归 `app/src/test/.../ui/TaskVisualsTest.kt`）。
 
 ## iOS
 

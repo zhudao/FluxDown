@@ -6,8 +6,9 @@
 //!   转交 `on_task_done`；`retry_rx` / `missing_cleanup_rx` / `retention_purge_rx` / `file_hash_rx` 取出后丢弃
 //!   内容（worker 关闭自动重试、不扫描文件、不算哈希，这些通道不会有有效消息）。`resolve_rx` /
 //!   `plugin_retry_rx` 只在引擎 `plugins` feature 下存在，本 crate 不启用。
-//! - **无交互**：`NoopSink` 丢弃事件，`NoopSelection` 让 BT 下全部文件、HLS 取最高码率；建任务一律
-//!   `unattended_selection = true`。
+//! - **无交互**：`NoopSink` 丢弃事件，`NoopSelection` 让 BT 下全部文件；建任务一律 `unattended_selection = true`。
+//!   引擎只用来跑 BT 来源：HTTP 来源由 [`crate::relay`] 自己取，HLS / DASH 分段清单在 `fetch::prepare` 与
+//!   探测时就以 `source_unsupported` 拒绝，不会交给引擎（云端离线下载不支持分段合并）。
 //! - 全部对引擎 `&mut` 的调用都在单一 actor 任务里串行执行；其它任务经命令通道与它交互，进度读 DB。
 //! - 引擎自动重试关闭（`max_auto_retries = 0`）：失败由调度端按 `retryable` 决定是否重新派发。
 
@@ -61,6 +62,14 @@ enum Command {
     Remove {
         task_id: String,
         reply: oneshot::Sender<Result<(), HostError>>,
+    },
+    Pause {
+        task_id: String,
+        reply: oneshot::Sender<()>,
+    },
+    Resume {
+        task_id: String,
+        reply: oneshot::Sender<()>,
     },
     Shutdown {
         ack: oneshot::Sender<()>,
@@ -234,6 +243,39 @@ impl EngineHost {
         rx.await.map_err(|_| HostError::Closed)?
     }
 
+    /// 暂停任务（引擎停止写盘，已落盘的数据与 BT 会话保留）；返回时暂停请求已交给引擎。
+    /// 用于账本暂时放不下 BT 任务的整盘占用时让引擎先停手，见 [`crate::fetch`]。
+    ///
+    /// # Errors
+    /// actor 已退出。
+    pub async fn pause(&self, task_id: &str) -> Result<(), HostError> {
+        let (reply, rx) = oneshot::channel();
+        self.commands
+            .send(Command::Pause {
+                task_id: task_id.to_owned(),
+                reply,
+            })
+            .await
+            .map_err(|_| HostError::Closed)?;
+        rx.await.map_err(|_| HostError::Closed)
+    }
+
+    /// 恢复 [`Self::pause`] 暂停的任务。
+    ///
+    /// # Errors
+    /// actor 已退出。
+    pub async fn resume(&self, task_id: &str) -> Result<(), HostError> {
+        let (reply, rx) = oneshot::channel();
+        self.commands
+            .send(Command::Resume {
+                task_id: task_id.to_owned(),
+                reply,
+            })
+            .await
+            .map_err(|_| HostError::Closed)?;
+        rx.await.map_err(|_| HostError::Closed)
+    }
+
     /// 暂停全部任务并关闭引擎（进程退出前调用）。
     pub async fn shutdown(&self) {
         let (ack, rx) = oneshot::channel();
@@ -285,6 +327,18 @@ async fn run_actor(
                         .map_err(|error| HostError::Delete(error.to_string()));
                     if reply.send(outcome).is_err() {
                         tracing::debug!("remove_task caller went away");
+                    }
+                }
+                Some(Command::Pause { task_id, reply }) => {
+                    engine.manager.pause_task(&task_id).await;
+                    if reply.send(()).is_err() {
+                        tracing::debug!("pause_task caller went away");
+                    }
+                }
+                Some(Command::Resume { task_id, reply }) => {
+                    engine.manager.resume_task(&task_id).await;
+                    if reply.send(()).is_err() {
+                        tracing::debug!("resume_task caller went away");
                     }
                 }
                 Some(Command::Shutdown { ack }) => {

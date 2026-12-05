@@ -1,11 +1,9 @@
-//! 取源进度快照：从引擎的持久化状态（任务行 / 分段表 / BT 会话目录）推断「哪些字节已经落盘」。
+//! 取源进度快照：从引擎的持久化状态（任务行 / BT 会话目录）推断「哪些字节已经落盘」。
 //!
-//! 引擎的写入者租约独占数据目录，这里只读它自己对外公开的事实，不碰引擎内部状态：
+//! 只服务 BT 来源（HTTP 来源由 [`crate::relay`] 自己取，不经引擎）。引擎的写入者租约独占数据目录，这里只读
+//! 它自己对外公开的事实，不碰引擎内部状态：
 //!
-//! - **HTTP**：分段表 `task_segments` 的 `downloaded_bytes` 只在对应字节 fdatasync 之后才入库
-//!   （引擎的 BUG-COORD-FSYNC 不变式），所以 `[start, start + downloaded)` 一定已持久化；分段重新切分、
-//!   并发乱序都体现在分段表里，区间集合 [`Coverage`] 自然合并。
-//! - **BT**：librqbit 的 have 位图 `{info_hash}.bitv`（按累计字节周期性落盘），经种子布局折算成每个文件内的
+//! - librqbit 的 have 位图 `{info_hash}.bitv`（按累计字节周期性落盘），经种子布局折算成每个文件内的
 //!   已校验区间；乱序到达的 piece 只要覆盖整片就可上传。
 //! - 任务完成（`status = 3`）后整个文件都算已落盘。
 
@@ -13,8 +11,7 @@ use std::path::{Path, PathBuf};
 
 use fluxdown_engine::bt_partfile::persistence_dir;
 use fluxdown_engine::bt_task_files::{TorrentLayout, layout_from_torrent_bytes};
-use fluxdown_engine::db::{Db, DbError, SegmentInfo};
-use fluxdown_engine::downloader::TEMP_EXT;
+use fluxdown_engine::db::{Db, DbError};
 use fluxdown_engine::model::TaskInfo;
 
 use crate::parts::{Coverage, TorrentSpan, file_coverage_from_pieces};
@@ -57,6 +54,8 @@ pub struct Snapshot {
     pub files: Option<Vec<FileLayout>>,
     /// 与 `files` 同下标：字节已落盘的区间。
     pub coverage: Vec<Coverage>,
+    /// 种子 info 字典的 `private` 标志（BEP 27）：BT 来源拿到元数据后才知道，其余来源恒为 `None`。
+    pub private: Option<bool>,
 }
 
 impl Snapshot {
@@ -67,6 +66,7 @@ impl Snapshot {
             bytes_total: None,
             files: None,
             coverage: Vec::new(),
+            private: None,
         }
     }
 }
@@ -101,168 +101,6 @@ fn non_negative(value: i64) -> u64 {
     u64::try_from(value).unwrap_or(0)
 }
 
-/// 取源来源。
-pub enum Source {
-    Http(HttpSource),
-    Bt(Box<BtSource>),
-}
-
-impl Source {
-    /// 当前快照。
-    ///
-    /// # Errors
-    /// 读引擎状态失败，或来源给出不安全的路径。
-    pub async fn snapshot(&mut self) -> Result<Snapshot, SourceError> {
-        match self {
-            Self::Http(source) => source.snapshot().await,
-            Self::Bt(source) => source.snapshot().await,
-        }
-    }
-
-    /// 文件 `idx` 当前在磁盘上的位置（引擎会在临时名 / 暂存目录 / 终点之间搬动，调用方遇读取失败要重新定位）。
-    pub async fn locate(&self, idx: u32) -> Option<PathBuf> {
-        match self {
-            Self::Http(source) => source.locate().await,
-            Self::Bt(source) => source.locate(idx).await,
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// HTTP
-// ---------------------------------------------------------------------------
-
-pub struct HttpSource {
-    db: Db,
-    task_id: String,
-    save_dir: PathBuf,
-    /// 最近一次快照里的文件名（`locate` 用）。
-    file_name: std::sync::Mutex<String>,
-}
-
-impl HttpSource {
-    #[must_use]
-    pub fn new(db: Db, task_id: String, save_dir: PathBuf) -> Self {
-        Self {
-            db,
-            task_id,
-            save_dir,
-            file_name: std::sync::Mutex::new(String::new()),
-        }
-    }
-
-    fn name(&self) -> String {
-        self.file_name
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
-    }
-
-    async fn snapshot(&mut self) -> Result<Snapshot, SourceError> {
-        let Some(task) = self.db.load_task_by_id(&self.task_id).await? else {
-            return Ok(Snapshot::missing());
-        };
-        let state = state_of(&task);
-        let name = task.file_name.clone();
-        *self
-            .file_name
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = name.clone();
-        let bytes_done = non_negative(task.downloaded_bytes);
-        let total = u64::try_from(task.total_bytes)
-            .ok()
-            .filter(|total| *total > 0);
-        let mut snapshot = Snapshot {
-            state: state.clone(),
-            bytes_done,
-            bytes_total: total,
-            files: None,
-            coverage: Vec::new(),
-        };
-        if name.is_empty() {
-            return Ok(snapshot);
-        }
-        check_relative_path(&name)?;
-
-        if state == RunState::Completed {
-            // 终态文件大小以磁盘为准（HLS / DASH 等合并产物的大小只有写完才知道）。
-            if let Ok(metadata) = tokio::fs::metadata(self.save_dir.join(&name)).await {
-                let size = metadata.len();
-                let mut coverage = Coverage::new();
-                coverage.add(0, size);
-                snapshot.bytes_total = Some(size);
-                snapshot.files = Some(vec![FileLayout {
-                    idx: 0,
-                    path: name,
-                    size,
-                }]);
-                snapshot.coverage = vec![coverage];
-            }
-            return Ok(snapshot);
-        }
-        if state != RunState::Running {
-            return Ok(snapshot);
-        }
-        let Some(total) = total else {
-            return Ok(snapshot);
-        };
-        let segments = self.db.load_segments(&self.task_id).await?;
-        if let Some(coverage) = http_coverage(&segments, total) {
-            snapshot.files = Some(vec![FileLayout {
-                idx: 0,
-                path: name,
-                size: total,
-            }]);
-            snapshot.coverage = vec![coverage];
-        }
-        Ok(snapshot)
-    }
-
-    async fn locate(&self) -> Option<PathBuf> {
-        let name = self.name();
-        if name.is_empty() || check_relative_path(&name).is_err() {
-            return None;
-        }
-        let temp = self.save_dir.join(format!("{name}{TEMP_EXT}"));
-        let fin = self.save_dir.join(&name);
-        for candidate in [temp, fin] {
-            if is_file(&candidate).await {
-                return Some(candidate);
-            }
-        }
-        None
-    }
-}
-
-/// 分段表覆盖了 `[0, total)` 的完整几何时，返回已落盘区间；几何不完整（尚未切段 / 单连接下载）返回 `None`。
-///
-/// 段 `end_byte` 为闭区间端点；分段表不完整时宁可不流式上传，也不能把一个不确定的文件大小登记给服务端。
-#[must_use]
-pub fn http_coverage(segments: &[SegmentInfo], total: u64) -> Option<Coverage> {
-    if segments.is_empty() {
-        return None;
-    }
-    let mut ordered: Vec<&SegmentInfo> = segments.iter().collect();
-    ordered.sort_by_key(|segment| segment.start_byte);
-    let mut next = 0u64;
-    let mut coverage = Coverage::new();
-    for segment in ordered {
-        let start = u64::try_from(segment.start_byte).ok()?;
-        let end = u64::try_from(segment.end_byte).ok()?.checked_add(1)?;
-        if start != next || end <= start {
-            return None;
-        }
-        let done = non_negative(segment.downloaded_bytes).min(end - start);
-        coverage.add(start, start + done);
-        next = end;
-    }
-    (next == total).then_some(coverage)
-}
-
-// ---------------------------------------------------------------------------
-// BT
-// ---------------------------------------------------------------------------
-
 struct BtFile {
     idx: u32,
     /// 种子内相对路径（`/` 分隔，已校验安全）。
@@ -275,6 +113,8 @@ struct BtFile {
 struct BtLayout {
     info_hash: String,
     piece_length: u64,
+    /// info 字典带私有标记（BEP 27）。
+    private: bool,
     /// 种子名（多文件种子的容器目录名）。
     name: String,
     files: Vec<BtFile>,
@@ -312,6 +152,12 @@ impl BtSource {
         }
     }
 
+    /// 引擎任务 ID。
+    #[must_use]
+    pub fn task_id(&self) -> &str {
+        &self.task_id
+    }
+
     async fn load_layout(&self, task_name: &str) -> Result<Option<BtLayout>, SourceError> {
         let bytes = if let Some(bytes) = &self.torrent_bytes {
             Some(bytes.clone())
@@ -335,7 +181,11 @@ impl BtSource {
         build_bt_layout(parsed, task_name)
     }
 
-    async fn snapshot(&mut self) -> Result<Snapshot, SourceError> {
+    /// 当前快照。
+    ///
+    /// # Errors
+    /// 读引擎状态失败，或来源给出不安全的路径。
+    pub async fn snapshot(&mut self) -> Result<Snapshot, SourceError> {
         let Some(task) = self.db.load_task_by_id(&self.task_id).await? else {
             return Ok(Snapshot::missing());
         };
@@ -348,6 +198,7 @@ impl BtSource {
                 .filter(|total| *total > 0),
             files: None,
             coverage: Vec::new(),
+            private: None,
         };
         if matches!(state, RunState::Failed(_)) {
             return Ok(snapshot);
@@ -358,6 +209,7 @@ impl BtSource {
         let Some(layout) = &self.layout else {
             return Ok(snapshot);
         };
+        snapshot.private = Some(layout.private);
         snapshot.files = Some(
             layout
                 .files
@@ -404,7 +256,8 @@ impl BtSource {
         Ok(snapshot)
     }
 
-    async fn locate(&self, idx: u32) -> Option<PathBuf> {
+    /// 文件 `idx` 当前在磁盘上的位置（引擎会在暂存目录 / 终点之间搬动，调用方遇读取失败要重新定位）。
+    pub async fn locate(&self, idx: u32) -> Option<PathBuf> {
         let layout = self.layout.as_ref()?;
         let file = layout.files.iter().find(|file| file.idx == idx)?;
         let save = self.save_dir.to_string_lossy();
@@ -464,6 +317,7 @@ fn build_bt_layout(
     Ok(Some(BtLayout {
         info_hash: parsed.info_hash,
         piece_length: parsed.piece_length,
+        private: parsed.private,
         name: if multi {
             task_name.to_owned()
         } else {
@@ -522,42 +376,6 @@ fn base32_decode(text: &str) -> Option<Vec<u8>> {
 mod tests {
     use super::*;
 
-    fn seg(index: i32, start: i64, end: i64, downloaded: i64) -> SegmentInfo {
-        SegmentInfo {
-            index,
-            start_byte: start,
-            end_byte: end,
-            downloaded_bytes: downloaded,
-        }
-    }
-
-    #[test]
-    fn out_of_order_segments_merge_into_coverage() {
-        // 三段（每段 10 字节）：第 1 段写完、第 3 段写了一半、第 2 段还没开始。
-        let segments = [seg(2, 20, 29, 5), seg(0, 0, 9, 10), seg(1, 10, 19, 0)];
-        let coverage = http_coverage(&segments, 30).unwrap();
-        assert!(coverage.covers(0, 10));
-        assert!(!coverage.covers(0, 11));
-        assert!(coverage.covers(20, 25));
-        assert_eq!(coverage.prefix(), 10);
-        assert_eq!(coverage.total(), 15);
-    }
-
-    #[test]
-    fn incomplete_segment_geometry_is_not_trusted() {
-        // 缺中间一段 / 末段没到 total / 没有分段：都不能当作可流式上传的文件。
-        assert!(http_coverage(&[seg(0, 0, 9, 10), seg(2, 20, 29, 0)], 30).is_none());
-        assert!(http_coverage(&[seg(0, 0, 9, 10)], 30).is_none());
-        assert!(http_coverage(&[], 30).is_none());
-        assert!(http_coverage(&[seg(0, 0, 39, 0)], 30).is_none());
-    }
-
-    #[test]
-    fn segment_downloaded_is_clamped_to_its_range() {
-        let coverage = http_coverage(&[seg(0, 0, 9, 99)], 10).unwrap();
-        assert_eq!(coverage.total(), 10);
-    }
-
     #[test]
     fn relative_paths_reject_traversal() {
         assert!(check_relative_path("movie.mkv").is_ok());
@@ -603,6 +421,7 @@ mod tests {
         let parsed = TorrentLayout {
             info_hash: "ab".repeat(20),
             piece_length: 16,
+            private: false,
             files: vec![
                 TorrentFileFact {
                     path: "a.bin".into(),
@@ -633,11 +452,30 @@ mod tests {
     }
 
     #[test]
+    fn bt_layout_carries_private_flag_into_snapshot_source() {
+        use fluxdown_engine::bt_task_files::TorrentFileFact;
+        let parsed = TorrentLayout {
+            info_hash: "ab".repeat(20),
+            piece_length: 16,
+            private: true,
+            files: vec![TorrentFileFact {
+                path: "a.bin".into(),
+                size: 20,
+                offset: 0,
+                padding: false,
+            }],
+        };
+        let layout = build_bt_layout(parsed, "").unwrap().unwrap();
+        assert!(layout.private);
+    }
+
+    #[test]
     fn bt_layout_rejects_traversal_paths() {
         use fluxdown_engine::bt_task_files::TorrentFileFact;
         let parsed = TorrentLayout {
             info_hash: "ab".repeat(20),
             piece_length: 16,
+            private: false,
             files: vec![TorrentFileFact {
                 path: "../../etc/passwd".into(),
                 size: 1,
