@@ -20,8 +20,8 @@ use fluxdown_protocol::{
 use fluxdown_ui_components::toast;
 use fluxdown_ui_i18n::Translator;
 use gpui::{
-    AnyWindowHandle, App, AppContext as _, Context, Entity, Pixels, ScrollHandle, SharedString,
-    Subscription, WeakEntity, Window, px,
+    AnyWindowHandle, App, AppContext as _, Context, Entity, FocusHandle, Focusable, Pixels,
+    ScrollHandle, SharedString, Subscription, WeakEntity, Window, px,
 };
 use gpui_component::{
     WindowExt as _,
@@ -40,6 +40,7 @@ use crate::{
         layout::Layout,
         list::{TaskFilter, TaskList},
         progress::ProgressTracker,
+        selection::Selection,
         source::{InputAnalysis, analyze},
         torrent::TorrentFile,
     },
@@ -134,6 +135,8 @@ pub struct OfflineView {
     pub(crate) filter: TaskFilter,
     pub(crate) layout: Layout,
     pub(crate) refreshing: bool,
+    /// 最近一次发起刷新的时刻（窗口重新可见时据此决定要不要立即补刷）。
+    last_refresh: Option<Instant>,
     pub(crate) loading_more: bool,
     polling: bool,
     /// 渲染用的当前时间（进入页面、每次刷新与本地重绘时更新，不在渲染里取，保证一帧内一致）。
@@ -148,6 +151,10 @@ pub struct OfflineView {
     /// 任务区上一帧量到的宽度（决定表格列与网格列数）。
     pub(crate) body_width: Rc<Cell<Pixels>>,
     pub(crate) scroll: ScrollHandle,
+    /// 页面根焦点：键位上下文 [`crate::commands::KEY_CONTEXT`] 生效的前提。
+    pub(crate) focus_handle: FocusHandle,
+    /// 多选（全选 / 批量删除等）；只含当前筛选下可见的任务。
+    pub(crate) selection: Selection,
     // 新建
     pub(crate) input: Entity<TextareaState>,
     input_placeholder: SharedString,
@@ -200,8 +207,7 @@ impl OfflineView {
         let this = cx.weak_entity();
         let visibility = window.observe_window_visibility(move |visibility, _, cx| {
             let Ok(()) = this.update(cx, |this, cx| {
-                this.window_visible = visibility.is_visible();
-                this.sync_timers(cx);
+                this.visibility_changed(visibility.is_visible(), cx);
             }) else {
                 // 视图已释放，观察随之失效。
                 return;
@@ -223,6 +229,7 @@ impl OfflineView {
             filter: TaskFilter::default(),
             layout: Layout::default(),
             refreshing: false,
+            last_refresh: None,
             loading_more: false,
             polling: false,
             now: local_now(),
@@ -232,6 +239,8 @@ impl OfflineView {
             tick_generation: 0,
             body_width: Rc::new(Cell::new(px(0.))),
             scroll: ScrollHandle::new(),
+            focus_handle: cx.focus_handle(),
+            selection: Selection::default(),
             input,
             input_placeholder,
             analysis: InputAnalysis::default(),
@@ -337,6 +346,7 @@ impl OfflineView {
         self.quota = None;
         self.list.clear();
         self.progress.clear();
+        self.selection.clear();
         self.refreshing = false;
         self.loading_more = false;
         self.creating = false;
@@ -358,7 +368,26 @@ impl OfflineView {
     pub fn on_shown(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.window_visible = window.is_visible();
         self.touch_clock();
+        // 进入页面即接管焦点，全选 / 删除等快捷键不必先点一下列表。
+        self.focus_handle.focus(window, cx);
         self.start_refresh(Refresh::Full, cx);
+        self.sync_timers(cx);
+    }
+
+    /// 窗口可见性变化。轮询在窗口不可见（最小化、被其他窗口完全遮挡）时停下，列表停在旧数据上；
+    /// 重新可见时先立即补一次刷新再恢复轮询，不让用户对着过期状态等一个轮询间隔。距上次刷新
+    /// 不足一个轮询间隔时不补，避免遮挡状态来回切换时连发请求。
+    fn visibility_changed(&mut self, visible: bool, cx: &mut Context<Self>) {
+        let shown = visible && !self.window_visible;
+        self.window_visible = visible;
+        if shown
+            && self.poll_wanted(cx)
+            && self
+                .last_refresh
+                .is_none_or(|at| at.elapsed() >= POLL_INTERVAL)
+        {
+            self.start_refresh(Refresh::Poll, cx);
+        }
         self.sync_timers(cx);
     }
 
@@ -379,6 +408,7 @@ impl OfflineView {
             return;
         }
         self.refreshing = true;
+        self.last_refresh = Some(Instant::now());
         self.touch_clock();
         let epoch = self.account_epoch;
         let port = Arc::clone(&self.port);
@@ -621,10 +651,11 @@ impl OfflineView {
 
     // ───────────────────────── 列表变化 / 轮询 / 本地重绘 ─────────────────────────
 
-    /// 任务列表变了（合并、新建、删除、清空）：同步进度样本，并重新决定要不要挂计时器。
+    /// 任务列表变了（合并、新建、删除、清空）：同步进度样本与选择，并重新决定要不要挂计时器。
     pub(crate) fn list_changed(&mut self, cx: &mut Context<Self>) {
         self.touch_clock();
         self.progress.sync(&self.list.items, self.clock);
+        self.prune_selection();
         self.sync_timers(cx);
     }
 
@@ -764,6 +795,13 @@ impl OfflineView {
             Tone::Warning => toast::warning(message),
             Tone::Error => toast::error(message),
         }
+    }
+}
+
+/// 页面根焦点：宿主切到本页时据此聚焦。
+impl Focusable for OfflineView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
     }
 }
 
