@@ -82,6 +82,18 @@ pub enum ActorOperation {
         /// 分类目录路由，见 `DaemonCreateTaskParams::category_route`。
         category_route: Option<fluxdown_protocol::CategoryRouteDto>,
     },
+    BrowserDownloadStart {
+        params: Box<fluxdown_protocol::DaemonBrowserDownloadStartParams>,
+    },
+    BrowserDownloadProgress {
+        params: fluxdown_protocol::DaemonBrowserDownloadProgressParams,
+    },
+    BrowserDownloadComplete {
+        params: fluxdown_protocol::DaemonBrowserDownloadCompleteParams,
+    },
+    BrowserDownloadFail {
+        params: fluxdown_protocol::DaemonBrowserDownloadFailParams,
+    },
     /// BT 任务实况（`daemon.task.btStatus`）：peer 与 tracker 状态。
     BtStatus {
         task_id: String,
@@ -294,6 +306,10 @@ pub enum ActorOperation {
         expected_revision: u64,
         values: BTreeMap<String, String>,
     },
+    SetThrottleOverride {
+        download_limit_bytes: Option<u64>,
+        upload_limit_bytes: Option<u64>,
+    },
     ClearConnPolicy,
     SiteAuthDelete {
         site: String,
@@ -356,10 +372,13 @@ pub enum ActorOperation {
     ResolveSource(fluxdown_engine::plugin::resolve_source::SourceResolveRequest),
     RssCreate {
         source: Box<RssSourceInfo>,
+        synced_position: Option<i32>,
     },
     RssUpdate {
         source: Box<RssSourceInfo>,
+        synced_position: Option<i32>,
     },
+    RssReorder(Vec<String>),
     RssDelete {
         source_id: String,
     },
@@ -403,6 +422,7 @@ pub enum ActorResult {
     /// 与 `CreateTasks` 的 `items` 逐条同序的结果。
     CreatedMany(Vec<CreateTaskOutcome>),
     Boolean(bool),
+    Task(Box<fluxdown_protocol::TaskDto>),
     ProxyLatency(i64),
     Config(fluxdown_protocol::DaemonConfigSnapshot),
     ConnPolicy(fluxdown_protocol::ConnPolicySummaryDto),
@@ -1469,6 +1489,64 @@ async fn execute_operation(
                 .ok_or_else(|| ActorError::Operation("failed to persist task".to_owned()))?;
             return Ok(ActorResult::Created(task_id));
         }
+        ActorOperation::BrowserDownloadStart { params } => {
+            let params = *params;
+            let save_dir = resolve_save_dir(&engine.db, params.save_dir).await?;
+            let queue_id = resolve_queue_id(&engine.db, params.queue_id).await?;
+            let task_id = engine
+                .manager
+                .start_browser_download(
+                    fluxdown_engine::download_manager::BrowserDownloadStartSpec {
+                        url: params.url,
+                        file_name: params.file_name,
+                        save_dir,
+                        queue_id,
+                        referrer: params.referrer,
+                        total_bytes: params.total_bytes,
+                        request_method: params.request_method,
+                        category_route: params
+                            .category_route
+                            .map(fluxdown_engine_protocol::category_route_to_engine),
+                    },
+                )
+                .await
+                .map_err(ActorError::Operation)?;
+            return Ok(ActorResult::Created(task_id));
+        }
+        ActorOperation::BrowserDownloadProgress { params } => {
+            let active = engine
+                .manager
+                .report_browser_download_progress(
+                    &params.task_id,
+                    params.downloaded_bytes,
+                    params.total_bytes,
+                    params.speed,
+                )
+                .await;
+            return Ok(ActorResult::Boolean(!active));
+        }
+        ActorOperation::BrowserDownloadComplete { params } => {
+            let task = engine
+                .manager
+                .complete_browser_download(
+                    &params.task_id,
+                    std::path::Path::new(&params.source_path),
+                    params.file_name.as_deref(),
+                )
+                .await
+                .map_err(ActorError::Operation)?;
+            return Ok(ActorResult::Task(Box::new(
+                fluxdown_engine_protocol::task_info_to_dto(task),
+            )));
+        }
+        ActorOperation::BrowserDownloadFail { params } => {
+            engine
+                .manager
+                .fail_browser_download(&params.task_id, &params.error, params.cancelled)
+                .await
+                .map_err(ActorError::Operation)?;
+            return Ok(ActorResult::Unit);
+        }
         ActorOperation::SeedLocal {
             path,
             torrent_bytes,
@@ -2102,6 +2180,14 @@ async fn execute_operation(
             let snapshot = patch_config(engine, events, expected_revision, values).await?;
             return Ok(ActorResult::Config(snapshot));
         }
+        ActorOperation::SetThrottleOverride {
+            download_limit_bytes,
+            upload_limit_bytes,
+        } => {
+            engine
+                .manager
+                .set_throttle_override(download_limit_bytes, upload_limit_bytes);
+        }
         ActorOperation::ClearConnPolicy => {
             return Ok(ActorResult::ConnPolicy(
                 clear_conn_policy(engine, events).await?,
@@ -2194,18 +2280,41 @@ async fn execute_operation(
                 engine.manager.rss.sources().to_vec(),
             ));
         }
-        ActorOperation::RssCreate { source } => {
+        ActorOperation::RssCreate {
+            source,
+            synced_position,
+        } => {
             let id = engine
                 .manager
-                .create_rss_source(*source)
+                .create_rss_source(*source, synced_position)
                 .await
                 .ok_or_else(|| ActorError::InvalidArgument("RSS URL is required".to_owned()))?;
             return Ok(ActorResult::Created(id));
         }
-        ActorOperation::RssUpdate { source } => {
+        ActorOperation::RssUpdate {
+            source,
+            synced_position,
+        } => {
             return Ok(ActorResult::Boolean(
-                engine.manager.rss.update_source(*source).await,
+                engine
+                    .manager
+                    .rss
+                    .update_source(*source, synced_position)
+                    .await,
             ));
+        }
+        ActorOperation::RssReorder(source_ids) => {
+            if !engine
+                .manager
+                .rss
+                .reorder_sources(&source_ids)
+                .await
+                .map_err(|error| ActorError::Operation(format!("{error:#}")))?
+            {
+                return Err(ActorError::Conflict(
+                    "RSS source list has changed".to_owned(),
+                ));
+            }
         }
         ActorOperation::RssDelete { source_id } => {
             return Ok(ActorResult::Boolean(
