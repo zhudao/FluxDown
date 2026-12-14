@@ -96,6 +96,7 @@ struct ProtocolChannelTests {
         func close() {}
         func categorySaveDir(fileName _: String, url _: String) -> String? { nil }
         func createTask(_: CreateTaskRequest) async throws(HostError) -> String { "" }
+        func redownloadTask(_: String, request _: CreateTaskRequest) async throws(HostError) -> String { "" }
         func pause(_: String) async throws(HostError) {}
         func resume(_: String) async throws(HostError) {}
         func delete(_: String, deleteFiles _: Bool) async throws(HostError) {}
@@ -143,6 +144,17 @@ struct ProtocolChannelTests {
             #expect(error.code == .internal)
             #expect(error.message.contains("daemon.task.create"))
         }
+    }
+
+    @Test func categoryWritebackLeavesExistingPreferencesAloneWhenModeIsAbsent() async {
+        let session = Recording()
+        session.reply = Data(#"{"ok":true,"revision":1}"#.utf8)
+        await session.rememberCategoryMode(nil)
+        await session.rememberCategoryMode(.noCategory)
+
+        let calls = session.calls
+        #expect(calls.map(\.0) == [HostMethod.agentPreferencesPatch])
+        #expect(calls.first?.1 == #"{"sync":false,"values":{"download.last_category_mode":"none"}}"#)
     }
 
     // MARK: 常量表

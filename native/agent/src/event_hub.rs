@@ -1,10 +1,11 @@
 //! agent 自有状态与 daemon 缓存的原子投影和事件序列。
 
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use fluxdown_protocol::{
     AgentEvent, AgentSnapshot, DaemonEvent, DaemonSnapshot, EventFrame, ServiceEvent, Snapshot,
-    SnapshotBody, apply_agent_event,
+    SnapshotBody, TaskDto, WsServerMsg, apply_agent_event,
 };
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -13,13 +14,225 @@ use uuid::Uuid;
 /// `Arc<EventFrame>`（约 40B / 槽）而不是内联帧（约 600B / 槽），8192 槽常驻约 0.3MB；
 /// 每个订阅者 `recv` 也只是引用计数加一，不再深拷贝整帧。
 const EVENT_CAPACITY: usize = 8192;
+const RECENT_TASK_RUN_CAPACITY: usize = 1024;
 
 struct AgentEventState {
     epoch: String,
     sequence: u64,
     snapshot: AgentSnapshot,
+    /// Sequence of a real transition into a new run, not a completion snapshot.
+    recent_task_runs: VecDeque<ObservedTaskRun>,
+    failure_annotations: FailureAnnotations,
     #[cfg(all(feature = "desktop", any(windows, test)))]
     tray: TrayRound,
+}
+
+struct ObservedTaskRun {
+    task_id: String,
+    started: u64,
+    completed: bool,
+}
+
+impl ObservedTaskRun {
+    fn id(&self, epoch: &str) -> String {
+        format!("{epoch}:{}", self.started)
+    }
+}
+
+impl AgentEventState {
+    fn observe_run_transitions(&mut self, event: &AgentEvent) {
+        if event.replaces_daemon_snapshot() {
+            self.recent_task_runs.clear();
+            return;
+        }
+        match event {
+            AgentEvent::Daemon(DaemonEvent::TaskChanged(task)) => {
+                self.observe_run(&task.task_id, task.status);
+            }
+            AgentEvent::Daemon(DaemonEvent::TasksChanged(tasks)) => {
+                for task in tasks {
+                    self.observe_run(&task.task_id, task.status);
+                }
+            }
+            AgentEvent::Daemon(DaemonEvent::Engine(WsServerMsg::TaskProgress {
+                task_id,
+                status,
+                ..
+            })) => {
+                self.observe_run(task_id, *status);
+            }
+            AgentEvent::Daemon(DaemonEvent::TaskDeleted { task_id }) => {
+                self.recent_task_runs.retain(|run| run.task_id != *task_id);
+            }
+            AgentEvent::Daemon(DaemonEvent::TasksDeleted { task_ids }) => {
+                self.recent_task_runs
+                    .retain(|run| !task_ids.contains(&run.task_id));
+            }
+            _ => {}
+        }
+    }
+
+    fn observe_run(&mut self, task_id: &str, status: i32) {
+        if status == 3 {
+            if let Some(run) = self
+                .recent_task_runs
+                .iter_mut()
+                .rev()
+                .find(|run| run.task_id == task_id)
+            {
+                run.completed = true;
+            }
+            return;
+        }
+        if !matches!(status, 0 | 1 | 5)
+            || !self
+                .snapshot
+                .daemon
+                .task(task_id)
+                .is_some_and(|task| matches!(task.status, 2..=4))
+        {
+            return;
+        }
+        let previous = self
+            .recent_task_runs
+            .iter()
+            .position(|run| run.task_id == task_id);
+        let task_id =
+            if let Some(run) = previous.and_then(|index| self.recent_task_runs.remove(index)) {
+                run.task_id
+            } else {
+                if self.recent_task_runs.len() == RECENT_TASK_RUN_CAPACITY {
+                    drop(self.recent_task_runs.pop_front());
+                }
+                task_id.to_owned()
+            };
+        self.recent_task_runs.push_back(ObservedTaskRun {
+            task_id,
+            started: self.sequence,
+            completed: false,
+        });
+    }
+}
+
+#[derive(Default)]
+struct FailureAnnotations(HashMap<String, FailureAnnotation>);
+
+struct FailureAnnotation {
+    url: String,
+    revision: Option<i64>,
+    original: String,
+    instruction: String,
+    seen_in_replacement: bool,
+}
+
+impl FailureAnnotations {
+    fn apply(
+        &mut self,
+        task_id: &str,
+        status: i32,
+        url: &str,
+        revision: Option<i64>,
+        message: &mut String,
+        replacement: bool,
+    ) {
+        if let Some(annotation) = self.0.get_mut(task_id) {
+            if status == 4
+                && url == annotation.url
+                && revision == annotation.revision
+                && *message == annotation.original
+            {
+                message.clone_from(&annotation.instruction);
+                annotation.seen_in_replacement = replacement;
+            } else {
+                self.0.remove(task_id);
+            }
+        }
+    }
+
+    fn apply_row(&mut self, task: &mut TaskDto, replacement: bool) {
+        self.apply(
+            &task.task_id,
+            task.status,
+            &task.url,
+            task.offline_failure_revision,
+            &mut task.error_message,
+            replacement,
+        );
+    }
+
+    fn touches_annotated_task(&self, event: &AgentEvent) -> bool {
+        if self.0.is_empty() {
+            return false;
+        }
+        match event {
+            AgentEvent::Daemon(DaemonEvent::TaskChanged(task)) => {
+                self.0.contains_key(&task.task_id)
+            }
+            AgentEvent::Daemon(DaemonEvent::TasksChanged(tasks)) => {
+                tasks.iter().any(|task| self.0.contains_key(&task.task_id))
+            }
+            AgentEvent::Daemon(DaemonEvent::Engine(WsServerMsg::TaskProgress {
+                task_id, ..
+            })) => self.0.contains_key(task_id),
+            _ => false,
+        }
+    }
+
+    fn replace_tasks(&mut self, tasks: &mut [TaskDto]) {
+        for task in tasks {
+            self.apply_row(task, true);
+        }
+        self.0
+            .retain(|_, annotation| std::mem::take(&mut annotation.seen_in_replacement));
+    }
+
+    fn apply_event(&mut self, event: &mut AgentEvent, daemon: &DaemonSnapshot) {
+        if self.0.is_empty() {
+            return;
+        }
+        match event {
+            AgentEvent::DaemonSnapshotReplaced(snapshot)
+            | AgentEvent::Daemon(DaemonEvent::SnapshotReplaced(snapshot))
+                if snapshot.task_total.is_none() =>
+            {
+                self.replace_tasks(&mut snapshot.tasks);
+            }
+            AgentEvent::Daemon(DaemonEvent::Engine(WsServerMsg::TasksSnapshot { tasks })) => {
+                self.replace_tasks(tasks);
+            }
+            AgentEvent::Daemon(DaemonEvent::TaskChanged(task)) => self.apply_row(task, false),
+            AgentEvent::Daemon(DaemonEvent::TasksChanged(tasks)) => {
+                for task in tasks {
+                    self.apply_row(task, false);
+                }
+            }
+            AgentEvent::Daemon(DaemonEvent::Engine(WsServerMsg::TaskProgress {
+                task_id,
+                status,
+                url,
+                error_message,
+                ..
+            })) if self.0.contains_key(task_id.as_str()) => {
+                let task = daemon.task(task_id);
+                let url = if url.is_empty() {
+                    task.map_or("", |task| task.url.as_str())
+                } else {
+                    url.as_str()
+                };
+                let revision = task.and_then(|task| task.offline_failure_revision);
+                self.apply(task_id, *status, url, revision, error_message, false);
+            }
+            AgentEvent::Daemon(DaemonEvent::TaskDeleted { task_id }) => {
+                self.0.remove(task_id);
+            }
+            AgentEvent::Daemon(DaemonEvent::TasksDeleted { task_ids }) => {
+                for task_id in task_ids {
+                    self.0.remove(task_id);
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 #[cfg(all(feature = "desktop", any(windows, test)))]
@@ -368,6 +581,9 @@ impl TrayRound {
 pub struct AgentEventHub {
     state: Arc<Mutex<AgentEventState>>,
     events: broadcast::Sender<Arc<EventFrame>>,
+    offline_events: broadcast::Sender<Arc<EventFrame>>,
+    // Reader = capture in flight, writer = install/shutdown; true = permanently closed.
+    captures: Arc<tokio::sync::RwLock<bool>>,
 }
 
 impl AgentEventHub {
@@ -376,16 +592,55 @@ impl AgentEventHub {
         // 慢连接（网络 RPC 在途 / 网络抖动）期间事件会在广播队列里排队；容量溢出会让该连接
         // 以 4009 event-gap 断线重连并重拉快照。任务进度事件较密，留足余量。
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
+        let (offline_events, _) = broadcast::channel(EVENT_CAPACITY);
         Self {
             state: Arc::new(Mutex::new(AgentEventState {
                 epoch: Uuid::new_v4().to_string(),
                 sequence: 0,
                 snapshot,
+                recent_task_runs: VecDeque::new(),
+                failure_annotations: FailureAnnotations::default(),
                 #[cfg(all(feature = "desktop", any(windows, test)))]
                 tray: TrayRound::default(),
             })),
             events,
+            offline_events,
+            captures: Arc::default(),
         }
+    }
+
+    pub(crate) fn subscribe_offline(&self) -> broadcast::Receiver<Arc<EventFrame>> {
+        self.offline_events.subscribe()
+    }
+
+    pub(crate) fn begin_capture(&self) -> Option<tokio::sync::OwnedRwLockReadGuard<bool>> {
+        let guard = Arc::clone(&self.captures).try_read_owned().ok()?;
+        (!*guard).then_some(guard)
+    }
+
+    pub(crate) async fn wait_to_begin_capture(
+        &self,
+    ) -> Option<tokio::sync::OwnedRwLockReadGuard<bool>> {
+        let guard = Arc::clone(&self.captures).read_owned().await;
+        (!*guard).then_some(guard)
+    }
+
+    pub(crate) fn captures_idle(&self) -> bool {
+        self.captures.try_write().is_ok_and(|guard| !*guard)
+    }
+
+    pub(crate) fn try_pause_captures(&self) -> Option<tokio::sync::RwLockWriteGuard<'_, bool>> {
+        let guard = self.captures.try_write().ok()?;
+        (!*guard).then_some(guard)
+    }
+
+    pub(crate) async fn pause_captures(&self) -> Option<tokio::sync::RwLockWriteGuard<'_, bool>> {
+        let guard = self.captures.write().await;
+        (!*guard).then_some(guard)
+    }
+
+    pub(crate) async fn close_captures(&self) {
+        *self.captures.write().await = true;
     }
 
     /// 进程内的**完整**快照（含任务表，O(任务数) 克隆）。线上一律走 [`Self::wire_snapshot`]；
@@ -409,6 +664,21 @@ impl AgentEventHub {
     pub fn wire_snapshot(&self) -> Snapshot {
         let state = lock_or_recover(&self.state);
         let mut header = state.snapshot.paged_header();
+        // A resync may skip the completion and a later restart. Identify the
+        // completed run in this snapshot independently of the paged task rows.
+        header.task_window_completed_runs = state
+            .recent_task_runs
+            .iter()
+            .filter(|run| {
+                run.completed
+                    && state
+                        .snapshot
+                        .daemon
+                        .task(&run.task_id)
+                        .is_some_and(|task| task.status == 3)
+            })
+            .map(|run| (run.task_id.clone(), run.id(&state.epoch)))
+            .collect();
         crate::link::refresh_request_ttls(&mut header.link_pairing_requests);
         Snapshot {
             epoch: state.epoch.clone(),
@@ -452,6 +722,24 @@ impl AgentEventHub {
     pub fn inspect<R>(&self, read: impl FnOnce(&AgentSnapshot) -> R) -> R {
         let state = lock_or_recover(&self.state);
         read(&state.snapshot)
+    }
+
+    pub(crate) fn cursor(&self) -> u64 {
+        lock_or_recover(&self.state).sequence
+    }
+
+    pub(crate) fn completed_run_after(&self, task_id: &str, after: u64) -> Option<(String, u64)> {
+        let state = lock_or_recover(&self.state);
+        let task = state.snapshot.daemon.task(task_id)?;
+        if task.status != 3 {
+            return None;
+        }
+        let run = state
+            .recent_task_runs
+            .iter()
+            .rev()
+            .find(|run| run.task_id == task_id && run.started > after && run.completed)?;
+        Some((run.id(&state.epoch), state.sequence))
     }
 
     #[cfg(all(feature = "desktop", any(windows, test)))]
@@ -589,13 +877,89 @@ impl AgentEventHub {
         self.publish(AgentEvent::DaemonSnapshotReplaced(snapshot))
     }
 
-    /// 先更新完整投影，再递增 sequence 并广播。广播 / 线上形态里的整表替换换成头或重载宣告
-    /// （[`AgentEvent::into_wire`]），任何一帧都不随任务数增长；订阅者经 `system.taskPage`
-    /// 分页取表，进程内消费者读 [`Self::inspect`] 的完整投影。
+    pub(crate) fn task_failure_matches(
+        &self,
+        task_id: &str,
+        must_exist: bool,
+        predicate: impl FnOnce(&str) -> bool,
+    ) -> Option<bool> {
+        let state = lock_or_recover(&self.state);
+        let daemon = &state.snapshot.daemon;
+        match daemon.task(task_id) {
+            Some(task) => {
+                let message = state
+                    .failure_annotations
+                    .0
+                    .get(task_id)
+                    .map_or(task.error_message.as_str(), |annotation| {
+                        annotation.original.as_str()
+                    });
+                Some(task.status == 4 && predicate(message))
+            }
+            None => (must_exist && daemon.task_total.is_none()).then_some(false),
+        }
+    }
+
+    /// Retain the instruction through refreshes only while they show the same failure.
+    pub(crate) fn annotate_task_failure(
+        &self,
+        task_id: &str,
+        revision: Option<i64>,
+        matches_failure: impl FnOnce(&str) -> bool,
+        message: &str,
+    ) {
+        let mut state = lock_or_recover(&self.state);
+        let Some(task) = state.snapshot.daemon.task(task_id) else {
+            return;
+        };
+        if task.status == 4
+            && task.offline_failure_revision == revision
+            && matches_failure(&task.error_message)
+        {
+            let task = task.clone();
+            state.failure_annotations.0.insert(
+                task_id.to_owned(),
+                FailureAnnotation {
+                    url: task.url.clone(),
+                    revision,
+                    original: task.error_message.clone(),
+                    instruction: message.to_owned(),
+                    seen_in_replacement: false,
+                },
+            );
+            self.publish_locked(
+                &mut state,
+                AgentEvent::Daemon(DaemonEvent::TaskChanged(task)),
+            );
+        }
+    }
+
+    /// 在同一临界区内更新完整投影与 sequence，再广播。线上整表替换换成头或重载宣告
+    /// （[`AgentEvent::into_wire`]）；订阅者经 `system.taskPage` 分页取表，进程内消费者
+    /// 读 [`Self::inspect`] 的完整投影。
     pub fn publish(&self, event: AgentEvent) -> Arc<EventFrame> {
         let mut state = lock_or_recover(&self.state);
-        apply_agent_event(&mut state.snapshot, &event);
+        self.publish_locked(&mut state, event)
+    }
+
+    fn publish_locked(
+        &self,
+        state: &mut AgentEventState,
+        mut event: AgentEvent,
+    ) -> Arc<EventFrame> {
+        let offline = self.offline_events.receiver_count() > 0;
+        // The renewal observer needs raw errors and unpaged reconnect snapshots.
+        let original = (offline
+            && (event.replaces_daemon_snapshot()
+                || state.failure_annotations.touches_annotated_task(&event)))
+        .then(|| event.clone());
+
         state.sequence = state.sequence.saturating_add(1);
+        state.observe_run_transitions(&event);
+        state
+            .failure_annotations
+            .apply_event(&mut event, &state.snapshot.daemon);
+        apply_agent_event(&mut state.snapshot, &event);
         #[cfg(all(feature = "desktop", any(windows, test)))]
         {
             let AgentEventState {
@@ -603,7 +967,7 @@ impl AgentEventHub {
                 tray,
                 sequence,
                 ..
-            } = &mut *state;
+            } = state;
             tray.sequence = *sequence;
             tray.apply(&event, &mut snapshot.daemon);
         }
@@ -613,6 +977,24 @@ impl AgentEventHub {
             previous: None,
             event: ServiceEvent::Agent(event.into_wire()),
         });
+        if offline {
+            let offline_frame = if let Some(original) = original {
+                Arc::new(EventFrame {
+                    epoch: frame.epoch.clone(),
+                    sequence: frame.sequence,
+                    previous: None,
+                    event: ServiceEvent::Agent(original),
+                })
+            } else {
+                Arc::clone(&frame)
+            };
+            if self.offline_events.send(offline_frame).is_err() {
+                tracing::trace!(
+                    sequence = frame.sequence,
+                    "last offline event subscriber disconnected"
+                );
+            }
+        }
         // 无订阅者时快照仍需更新，但无需入队，也不逐事件刷生命周期日志。
         if self.events.receiver_count() > 0 && self.events.send(Arc::clone(&frame)).is_err() {
             tracing::trace!(
@@ -632,6 +1014,54 @@ fn lock_or_recover<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn daemon_replacement_does_not_reuse_a_previously_completed_run() {
+        use super::{AgentEventHub, AgentSnapshot, DaemonEvent, DaemonSnapshot, SnapshotBody};
+
+        let task = |status| -> fluxdown_protocol::TaskDto {
+            serde_json::from_value(serde_json::json!({
+                "taskId": "task", "url": "https://example.test/task",
+                "fileName": "task", "saveDir": "/tmp", "status": status,
+                "downloadedBytes": 0, "totalBytes": 1, "createdAt": "1",
+            }))
+            .expect("task fixture")
+        };
+        for replace_from_agent in [true, false] {
+            let hub = AgentEventHub::new(AgentSnapshot::default());
+            hub.apply_daemon_event(DaemonEvent::TaskChanged(task(2)));
+            let before = hub.cursor();
+            hub.apply_daemon_event(DaemonEvent::TaskChanged(task(1)));
+            hub.apply_daemon_event(DaemonEvent::TaskChanged(task(3)));
+            let (old_run, _) = hub
+                .completed_run_after("task", before)
+                .expect("observed run");
+
+            let replacement = DaemonSnapshot {
+                tasks: vec![task(1)],
+                ..Default::default()
+            };
+            if replace_from_agent {
+                hub.replace_daemon_snapshot(replacement);
+            } else {
+                hub.apply_daemon_event(DaemonEvent::SnapshotReplaced(replacement));
+            }
+            hub.apply_daemon_event(DaemonEvent::TaskChanged(task(3)));
+            assert!(hub.completed_run_after("task", before).is_none());
+            let SnapshotBody::Agent(header) = hub.wire_snapshot().body else {
+                panic!("agent snapshot");
+            };
+            assert!(!header.task_window_completed_runs.contains_key("task"));
+
+            let before_new = hub.cursor();
+            hub.apply_daemon_event(DaemonEvent::TaskChanged(task(1)));
+            hub.apply_daemon_event(DaemonEvent::TaskChanged(task(3)));
+            let (new_run, _) = hub
+                .completed_run_after("task", before_new)
+                .expect("new observed run");
+            assert_ne!(old_run, new_run);
+        }
+    }
+
     #[cfg(feature = "desktop")]
     fn acknowledge_current(hub: &AgentEventHub, seen: &[&str]) {
         let snapshot = hub.snapshot();
@@ -1020,10 +1450,175 @@ mod tests {
     }
 
     use fluxdown_protocol::{
-        AgentSnapshot, DaemonEvent, DaemonSnapshot, SnapshotBody, TaskDto, WsServerMsg,
+        AgentEvent, AgentSnapshot, DaemonEvent, DaemonSnapshot, ServiceEvent, SnapshotBody,
+        TaskDto, WsServerMsg,
     };
 
     use super::AgentEventHub;
+
+    #[test]
+    fn offline_upgrade_instruction_survives_table_refresh_and_reconnect()
+    -> Result<(), serde_json::Error> {
+        let (hub, task) = annotated_offline_failure()?;
+        let frame = hub.apply_daemon_event(DaemonEvent::Engine(WsServerMsg::TasksSnapshot {
+            tasks: vec![task.clone()],
+        }));
+        assert!(matches!(
+            &frame.event,
+            ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::Engine(
+                WsServerMsg::TasksSnapshot { tasks }
+            ))) if tasks[0].error_message == UPGRADE
+        ));
+
+        hub.publish(AgentEvent::DaemonConnectionChanged(false));
+        hub.replace_daemon_snapshot(DaemonSnapshot {
+            tasks: vec![task],
+            ..DaemonSnapshot::default()
+        });
+        hub.publish(AgentEvent::DaemonConnectionChanged(true));
+        assert_eq!(offline_error(&hub).as_deref(), Some(UPGRADE));
+        Ok(())
+    }
+
+    #[test]
+    fn offline_upgrade_instruction_clears_when_failure_is_superseded()
+    -> Result<(), serde_json::Error> {
+        let (hub, mut task) = annotated_offline_failure()?;
+        let mut started = task.clone();
+        started.status = 1;
+        started.error_message.clear();
+        hub.apply_daemon_event(DaemonEvent::TaskChanged(started));
+        hub.apply_daemon_event(DaemonEvent::TaskChanged(task.clone()));
+        assert_eq!(offline_error(&hub).as_deref(), Some(OFFLINE_ERROR));
+
+        hub.annotate_task_failure(
+            "offline",
+            Some(1),
+            |message| message == OFFLINE_ERROR,
+            UPGRADE,
+        );
+        task.error_message = "permission denied".to_owned();
+        hub.apply_daemon_event(DaemonEvent::TasksChanged(vec![task]));
+        assert_eq!(offline_error(&hub).as_deref(), Some("permission denied"));
+        Ok(())
+    }
+
+    #[test]
+    fn reconnect_scopes_offline_upgrade_instruction_to_the_failure_revision()
+    -> Result<(), serde_json::Error> {
+        let (hub, mut task) = annotated_offline_failure()?;
+        let mut offline = hub.subscribe_offline();
+        hub.replace_daemon_snapshot(DaemonSnapshot {
+            tasks: vec![task.clone()],
+            ..DaemonSnapshot::default()
+        });
+        assert_eq!(offline_error(&hub).as_deref(), Some(UPGRADE));
+        let frame = offline
+            .try_recv()
+            .expect("receive unchanged reconnect failure");
+        assert!(matches!(
+            &frame.event,
+            ServiceEvent::Agent(AgentEvent::DaemonSnapshotReplaced(snapshot))
+                if snapshot.tasks[0].error_message == OFFLINE_ERROR
+        ));
+
+        task.offline_failure_revision = Some(2);
+        hub.replace_daemon_snapshot(DaemonSnapshot {
+            tasks: vec![task],
+            ..DaemonSnapshot::default()
+        });
+        assert_eq!(offline_error(&hub).as_deref(), Some(OFFLINE_ERROR));
+        hub.annotate_task_failure(
+            "offline",
+            Some(1),
+            |message| message == OFFLINE_ERROR,
+            UPGRADE,
+        );
+        assert_eq!(offline_error(&hub).as_deref(), Some(OFFLINE_ERROR));
+        Ok(())
+    }
+
+    #[test]
+    fn annotated_failure_retry_keeps_event_and_run_sequences() -> Result<(), serde_json::Error> {
+        let (hub, mut task) = annotated_offline_failure()?;
+        let mut offline = hub.subscribe_offline();
+        let mut client = hub.subscribe();
+        let failed = hub.apply_daemon_event(DaemonEvent::TaskChanged(task.clone()));
+        for (frame, message) in [
+            (offline.try_recv().expect("raw failure"), OFFLINE_ERROR),
+            (client.try_recv().expect("annotated failure"), UPGRADE),
+        ] {
+            assert_eq!(frame.sequence, failed.sequence);
+            assert!(matches!(
+                &frame.event,
+                ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::TaskChanged(row)))
+                    if row.error_message == message
+            ));
+        }
+
+        task.status = 1;
+        task.error_message.clear();
+        let started = hub.apply_daemon_event(DaemonEvent::TaskChanged(task.clone()));
+        assert!(
+            hub.completed_run_after("offline", failed.sequence)
+                .is_none()
+        );
+        task.status = 3;
+        let completed = hub.apply_daemon_event(DaemonEvent::TaskChanged(task));
+        let (run, sequence) = hub
+            .completed_run_after("offline", failed.sequence)
+            .expect("completed retry");
+        assert_eq!(run, format!("{}:{}", started.epoch, started.sequence));
+        assert_eq!(sequence, completed.sequence);
+        for mut receiver in [offline, client] {
+            for (expected, status) in [(&started, 1), (&completed, 3)] {
+                let frame = receiver.try_recv().expect("retry transition");
+                assert_eq!(frame.sequence, expected.sequence);
+                assert!(matches!(
+                    &frame.event,
+                    ServiceEvent::Agent(AgentEvent::Daemon(DaemonEvent::TaskChanged(row)))
+                        if row.status == status && row.error_message.is_empty()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    const OFFLINE_ERROR: &str = "HTTP 403";
+    const UPGRADE: &str = "Update the download service";
+
+    fn annotated_offline_failure() -> Result<(AgentEventHub, TaskDto), serde_json::Error> {
+        let hub = AgentEventHub::new(AgentSnapshot::default());
+        let task: TaskDto = serde_json::from_value(serde_json::json!({
+            "taskId": "offline",
+            "url": "https://example.com/file",
+            "fileName": "file.bin",
+            "saveDir": "/tmp",
+            "status": 4,
+            "downloadedBytes": 0,
+            "totalBytes": 100,
+            "errorMessage": OFFLINE_ERROR,
+            "offlineFailureRevision": 1,
+            "createdAt": "1"
+        }))?;
+        hub.apply_daemon_event(DaemonEvent::TaskChanged(task.clone()));
+        hub.annotate_task_failure(
+            "offline",
+            Some(1),
+            |message| message == OFFLINE_ERROR,
+            UPGRADE,
+        );
+        Ok((hub, task))
+    }
+
+    fn offline_error(hub: &AgentEventHub) -> Option<String> {
+        hub.inspect(|snapshot| {
+            snapshot
+                .daemon
+                .task("offline")
+                .map(|task| task.error_message.clone())
+        })
+    }
 
     #[test]
     fn daemon_snapshot_then_delta_share_agent_sequence_and_preserve_metadata()

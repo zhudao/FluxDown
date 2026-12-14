@@ -1,4 +1,5 @@
 import FluxDomain
+import Foundation
 import Testing
 
 @testable import FluxDown
@@ -145,33 +146,33 @@ struct BtFileTreeTests {
         BtFile(index: 3, path: "a/one.bin", size: 4000),
     ]
 
-    @Test func foldersFirstThenFilesAndSizesAccumulate() {
+    @Test func foldersFirstInOriginalSiblingOrderAndSizesAccumulate() throws {
         let root = buildBtTree(files)
         let rows = flattenBtTree(root, collapsed: [])
-        #expect(rows.map(\.id) == ["d:a", "d:a/x", "f:2", "f:3", "d:B", "f:1", "f:0"])
+        #expect(rows.map(\.id) == ["d:B", "f:1", "d:a", "d:a/x", "f:2", "f:3", "f:0"])
         #expect(root.size == 4321)
-        guard case let .folder(a) = root.children[0] else {
-            Issue.record("expected folder")
-            return
-        }
+        let a = try folder("a", in: root)
         #expect(a.indices.sorted() == [2, 3])
         #expect(a.size == 4300)
     }
 
     @Test func collapsedFolderHidesDescendants() {
         let rows = flattenBtTree(buildBtTree(files), collapsed: ["a"])
-        #expect(rows.map(\.id) == ["d:a", "d:B", "f:1", "f:0"])
+        #expect(rows.map(\.id) == ["d:B", "f:1", "d:a", "f:0"])
     }
 
-    @Test func triStateFolder() {
-        let root = buildBtTree(files)
-        guard case let .folder(a) = root.children[0] else {
-            Issue.record("expected folder")
-            return
-        }
+    @Test func triStateFolder() throws {
+        let a = try folder("a", in: buildBtTree(files))
         #expect(btFolderState(a, selected: []) == .off)
         #expect(btFolderState(a, selected: [2]) == .mixed)
         #expect(btFolderState(a, selected: [2, 3]) == .on)
+    }
+
+    private func folder(_ path: String, in root: BtFolderNode) throws -> BtFolderNode {
+        try #require(root.children.lazy.compactMap { node -> BtFolderNode? in
+            guard case let .folder(folder) = node, folder.path == path else { return nil }
+            return folder
+        }.first)
     }
 
     @Test func defaultCollapseOnlyForLargeLists() {
@@ -210,13 +211,14 @@ struct NewDownloadCategoryMemoryTests {
         for mode: SaveDirCategoryMode in [.noCategory, .category(category.id)] {
             let form = NewDownloadForm(prefill: "https://example.com/movie.mp4", state: try state(mode: mode.preferenceValue))
             #expect(form.categoryState.mode == mode)
+            #expect(form.categoryModeToRemember == mode)
             #expect(form.saveDir == (mode == .noCategory ? "/default" : category.saveDir))
             let request = try #require(form.buildRequests(startPaused: false, queue: "", manualProxy: "").first)
             #expect(request.offeredSaveDir == nil)
             #expect(request.saveDir == form.saveDir)
             #if FULL_FLAVOR
-            let base = form.manifestBase(queue: "", manualProxy: "")
-            #expect(base.categoryMode == mode)
+            let base = try #require(ManifestBaseOptions(request: request, categoryModeToRemember: form.categoryModeToRemember))
+            #expect(base.categoryModeToRemember == mode)
             #expect(base.offeredSaveDir == nil)
             #expect(base.saveDir == form.saveDir)
             #endif
@@ -233,6 +235,33 @@ struct NewDownloadCategoryMemoryTests {
         let none = NewDownloadForm(prefill: "", state: try state(mode: .string("none"), categories: []))
         #expect(none.categoryState.mode == .noCategory)
         #expect(none.saveDir == "/default")
+    }
+
+    @Test func capturedSaveDirectoryDoesNotReplaceRememberedCategoryUnlessCategoryChanges() throws {
+        let capture = ExternalCapture(try #require(URL(string:
+            "fluxdown://download?url=https%3A%2F%2Fhost.test%2Fa.zip&saveDir=%2Fexplicit"
+        )))
+        let form = NewDownloadForm(
+            state: try state(mode: .string("category:" + category.id)),
+            confirmation: CaptureConfirmation(capture, sessionGeneration: 1)
+        )
+        let request = try #require(form.buildRequests(startPaused: false, queue: "", manualProxy: "").first)
+        #expect(form.categoryState.mode == .noCategory)
+        #expect(request.saveDir == "/explicit")
+        #expect(request.offeredSaveDir == nil)
+        #expect(form.categoryModeToRemember == nil)
+        #if FULL_FLAVOR
+        let base = try #require(ManifestBaseOptions(request: request, categoryModeToRemember: form.categoryModeToRemember))
+        #expect(base.categoryModeToRemember == nil)
+        #endif
+
+        let session = UnavailableSession(HostError(.unavailable))
+        form.selectCategory(.category("deleted"), options: [category], session: session)
+        #expect(form.categoryModeToRemember == nil)
+        form.selectCategory(.category(category.id), options: [category], session: session)
+        #expect(form.categoryModeToRemember == .category(category.id))
+        form.selectCategory(.noCategory, options: [category], session: session)
+        #expect(form.categoryModeToRemember == .noCategory)
     }
 
     @Test func separateHostSnapshotsRestoreTheirOwnModes() throws {

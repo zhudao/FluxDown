@@ -10,12 +10,14 @@ import {
   CAPABILITY_AGENT_COPY_TASK_FILES,
   CAPABILITY_AGENT_OPEN_TASK_FILES,
   CAPABILITY_AGENT_REMOTE_BATCH,
+  CAPABILITY_DAEMON_CREATE_FROM_TORRENT,
   RpcError,
   downloadTaskFile,
   rpc,
   rpcStore,
 } from '../../../lib/rpc'
-import type { CreateTaskRequest, RemoteCommandParams } from '../../../lib/rpc'
+import type { CreateTaskRequest, RemoteCommandParams, TaskHashResult } from '../../../lib/rpc'
+import { TransportError } from '../../../lib/rpc/error'
 import { confirmDialog, toast } from '../../../ui'
 import { toastRpcError } from '../../../lib/rpcToast'
 import { rpcErrorKind, rpcErrorText } from '../../../lib/rpcErrorText'
@@ -234,21 +236,30 @@ export async function confirmIgnorePluginRetry(taskId: string): Promise<boolean>
   return ok ? guarded(() => rpc.daemon.plugin.ignoreRetry({ taskId })) : false
 }
 
-/** 可重新下载：本地已完成 / 失败且非 `torrent-file://` 哨兵。 */
+/** Only replayable completed or failed tasks on the connected host can be redownloaded. */
 export function canRedownload(view: DownloadTaskView): boolean {
   return (
     view.source === 'local' &&
     (view.state === 'completed' || view.state === 'failed') &&
+    // Failed tasks require recreation; completion discards the captured request body.
+    view.requestMethod === '' &&
+    !isBrowserOnlyUrl(view.url) &&
+    !isBrowserOnlyUrl(view.originUrl) &&
     !view.url.startsWith('torrent-file://')
   )
 }
 
-/** 删除（含文件）后按原参数重建。 */
+/** Let the host restart in place or authorize recreating the task. */
 export function redownloadViews(views: readonly DownloadTaskView[]): Promise<boolean> {
   return guardedAll(
     views.filter(canRedownload).map((view) => async () => {
       const dto = view.dto
       if (!dto) return
+      // Read the metadata before restartFile can delete the original record.
+      const metadata = await rpc.daemon.task.redownloadInfo({ taskId: dto.taskId })
+      const receipt = await rpc.daemon.task.restartFile({ taskId: dto.taskId, recreateIfPresent: true })
+      if (receipt === false || (typeof receipt === 'object' && receipt?.ok === true)) return
+      if (receipt !== true) throw new Error('Restart was not acknowledged')
       const request: CreateTaskRequest = {
         url: dto.originUrl === '' ? dto.url : dto.originUrl,
         fileName: dto.fileName,
@@ -263,8 +274,13 @@ export function redownloadViews(views: readonly DownloadTaskView[]): Promise<boo
         ignoreTlsErrors: dto.ignoreTlsErrors,
         startPaused: false,
       }
-      await rpc.daemon.task.delete({ taskId: dto.taskId, deleteFiles: true })
-      await rpc.daemon.task.create({ request })
+      await rpc.daemon.task.create({
+        request,
+        freshDownload: true,
+        ...(metadata.hlsHint === true && { hlsHint: true }),
+        ...(metadata.nameExplicit === false && { nameIsHint: true }),
+        ...(metadata.browserSource && { browserSource: metadata.browserSource }),
+      })
     }),
   )
 }
@@ -354,6 +370,30 @@ export function canCopyUrls(views: readonly DownloadTaskView[]): boolean {
 /** 「复制磁力链接 / 导出 .torrent」：单选的本地 BT 任务（任意状态）。 */
 export const canShareTorrent = (views: readonly DownloadTaskView[]): boolean =>
   views.length === 1 && views.every((view) => view.source === 'local' && view.protocol === 'bt')
+
+/** Check the negotiated capability and live host setting for both menu and submission. */
+export function canCreateFromTorrent(view: DownloadTaskView): boolean {
+  const { hello, snapshot } = rpcStore.peek()
+  return hello?.capabilities.includes(CAPABILITY_DAEMON_CREATE_FROM_TORRENT) === true &&
+    snapshot?.daemonConnected !== false && snapshot?.daemon.config.values.bt_enabled !== 'false' &&
+    view.source === 'local' && view.state === 'completed' && !view.fileMissing &&
+    view.protocol !== 'bt' && /^[^/\\]+\.torrent$/i.test(view.name) && !view.name.includes('\0')
+}
+
+/** PendingSelections brings the new task into the existing SelectionHost flow. */
+export async function createFromTorrent(view: DownloadTaskView): Promise<void> {
+  if (!canCreateFromTorrent(view)) return
+  try {
+    await rpc.daemon.task.createFromTorrent({ taskId: view.taskId })
+  } catch (error) {
+    if ((error instanceof TransportError && error.requestDelivery === 'receiptLost') ||
+        (error instanceof RpcError && error.reason === 'rpcReplyLost')) {
+      toast.key('torrentImportUnconfirmed', 'warning')
+    } else {
+      toastRpcError(error)
+    }
+  }
+}
 
 export async function copyMagnet(view: DownloadTaskView): Promise<void> {
   try {
@@ -504,23 +544,34 @@ export async function verifyTaskIntegrity(view: DownloadTaskView): Promise<void>
   }
 }
 
-/**
- * 计算已完成任务的文件哈希。成功不提示（行随 TaskChanged 更新）；失败按冲突原因提示，
- * `notify = false`（详情打开即算）不提示，行内回落为「计算」按钮。
- */
-export async function computeTaskFileHash(view: DownloadTaskView, algorithm: string, notify = true): Promise<void> {
+export type TaskFileHashReply = { result: TaskHashResult } | { error: string }
+
+/** 手动计算使用通知，核对失败由发起核对的输入行显示原因。 */
+export async function computeTaskFileHash(
+  view: DownloadTaskView,
+  algorithm: string,
+  { expectedHex, notify = true }: { expectedHex?: string; notify?: boolean } = {},
+): Promise<TaskFileHashReply> {
   const name = view.name
   try {
-    await rpc.daemon.task.hash(view.taskId, algorithm)
-  } catch (error) {
-    if (!notify) return
-    if (error instanceof RpcError && error.is('conflict') && error.reason === 'taskStateConflict') {
-      toast.error(t('fileHashChanged', { name }))
-    } else if (error instanceof RpcError && error.is('conflict') && !error.reason) {
-      toast.warning(t('fileHashBusy', { name }))
-    } else {
-      toast.error(t('fileHashFailed', { name, error: rpcErrorText(error, t) }))
+    const result = await rpc.daemon.task.hash({ taskId: view.taskId, algorithm, expectedHex })
+    if (expectedHex !== undefined && typeof result.matches !== 'boolean') {
+      return { error: t('fileHashVerificationUnavailable') }
     }
+    return { result }
+  } catch (error) {
+    const conflict = error instanceof RpcError && error.is('conflict')
+    const busy = conflict && !error.reason
+    const message = conflict && error.reason === 'taskStateConflict'
+      ? t('fileHashChanged', { name })
+      : busy
+        ? t('fileHashBusy', { name })
+        : t('fileHashFailed', { name, error: rpcErrorText(error, t) })
+    if (notify && expectedHex === undefined) {
+      if (busy) toast.warning(message)
+      else toast.error(message)
+    }
+    return { error: message }
   }
 }
 

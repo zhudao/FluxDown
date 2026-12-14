@@ -22,6 +22,8 @@ public protocol HostSession: AnyObject, Sendable {
 
     // daemon.task.*
     func createTask(_ request: CreateTaskRequest) async throws(HostError) -> String
+    /// Restart on the owning host; `request` is used only if the host requires recreation.
+    func redownloadTask(_ taskId: String, request: CreateTaskRequest) async throws(HostError) -> String
     func pause(_ taskId: String) async throws(HostError)
     func resume(_ taskId: String) async throws(HostError)
     func delete(_ taskId: String, deleteFiles: Bool) async throws(HostError)
@@ -95,7 +97,8 @@ public extension HostSession {
     }
 
     /// 只由当前主机下载提交成功路径调用；与下发到其它设备、取消和自动预测无关。
-    func rememberCategoryMode(_ mode: SaveDirCategoryMode) async {
+    func rememberCategoryMode(_ mode: SaveDirCategoryMode?) async {
+        guard let mode else { return }
         let params = PreferencesPatchParams(values: [SaveDirCategoryMode.preferenceKey: mode.preferenceValue], sync: false)
         // 偏好写回为 best effort，不将已成功创建的下载误报为失败。
         let _: PreferencesPatchResult? = try? await call(HostMethod.agentPreferencesPatch, params: params)
@@ -130,6 +133,10 @@ public struct CreateTaskRequest: Sendable, Hashable {
     /// 新建下载表单 / 外部捕获给出的「分类前默认目录」；nil = 不做分类路由，
     /// 非 nil 时由 Rust 按当前主机的分类规则决定最终目录。
     public var offeredSaveDir: String?
+    public var freshDownload: Bool
+    public var hlsHint: Bool
+    /// 浏览器给出的建议文件名，解析器可替换。
+    public var nameIsHint: Bool
 
     public init(
         url: String,
@@ -148,7 +155,10 @@ public struct CreateTaskRequest: Sendable, Hashable {
         httpUser: String = "",
         httpPassword: String = "",
         saveSiteAuth: Bool = false,
-        offeredSaveDir: String? = nil
+        offeredSaveDir: String? = nil,
+        freshDownload: Bool = false,
+        hlsHint: Bool = false,
+        nameIsHint: Bool = false
     ) {
         self.url = url
         self.fileName = fileName
@@ -167,6 +177,9 @@ public struct CreateTaskRequest: Sendable, Hashable {
         self.httpPassword = httpPassword
         self.saveSiteAuth = saveSiteAuth
         self.offeredSaveDir = offeredSaveDir
+        self.freshDownload = freshDownload
+        self.hlsHint = hlsHint
+        self.nameIsHint = nameIsHint
     }
 }
 

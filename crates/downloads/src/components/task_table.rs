@@ -5,6 +5,7 @@ use std::{
     cmp::Ordering,
     collections::{HashMap, HashSet, VecDeque},
     ops::Range,
+    path::{Component, Path},
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -38,7 +39,7 @@ use crate::{
     components::{
         conflict_badge::conflict_badge, file_icon::task_file_icon, task_drag::DraggedTasks,
     },
-    controller::DownloadsCommand,
+    controller::{DownloadsCommand, DownloadsResult},
     deletion::{MIN_BATCH_DELETE, split_local_deletes},
     model::{
         CategoryIndex, DownloadFilter, DownloadTaskView, RowChange, RowId, RowKey,
@@ -485,10 +486,12 @@ pub(crate) struct TaskMenuFacts {
     pub(crate) url_replaceable: bool,
     /// `url` 是 `blob:` / `data:` 浏览器本地链接（引擎无法恢复或重试）。
     pub(crate) is_browser_only: bool,
+    replayable_request: bool,
     /// 失败态、错误消息带插件重试前缀且非任务组成员（组成员的原始链接是分享页，daemon 拒绝忽略重试）。
     pub(crate) is_plugin_retry_error: bool,
     /// 已完成但产物已不在下载目录（文件跟踪扫描结果）。
     pub(crate) file_missing: bool,
+    pub(crate) is_torrent_file: bool,
     /// 本地做种中（已完成且 seeding_status 1 / 8）：可暂停（停止做种）。
     pub(crate) is_seeding: bool,
     /// 已完成且做种已停止 / 达标（seeding_status 2..=7）、产物仍在：可继续（恢复做种）。
@@ -574,6 +577,14 @@ impl TaskMenuFacts {
         self.is_local && self.is_bt && self.state == TaskState::Completed && !self.file_missing
     }
 
+    pub(crate) fn can_redownload(&self) -> bool {
+        self.is_local
+            && matches!(self.state, TaskState::Completed | TaskState::Failed)
+            && !self.is_torrent_sentinel
+            && !self.is_browser_only
+            && self.replayable_request
+    }
+
     /// 「复制磁力链接 / 导出 .torrent」可用：本机 BT 任务（任意状态）。
     pub(crate) fn can_share_torrent(&self) -> bool {
         self.is_local && self.is_bt
@@ -582,6 +593,10 @@ impl TaskMenuFacts {
     /// 本地已完成且产物仍在下载目录：「打开文件」「复制文件」的共同前提。
     pub(crate) fn has_product_on_disk(&self) -> bool {
         self.is_local && self.state == TaskState::Completed && !self.file_missing
+    }
+
+    pub(crate) fn can_create_from_torrent(&self) -> bool {
+        self.has_product_on_disk() && !self.is_bt && self.is_torrent_file
     }
 
     pub(crate) fn can_clear_task_file(&self) -> bool {
@@ -597,6 +612,17 @@ impl TaskMenuFacts {
             ShareLink::None => false,
         }
     }
+}
+
+fn is_torrent_artifact_name(name: &str) -> bool {
+    let path = Path::new(name);
+    let mut components = path.components();
+    !name.contains(['/', '\\', '\0'])
+        && matches!(components.next(), Some(Component::Normal(_)))
+        && components.next().is_none()
+        && path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("torrent"))
 }
 
 /// 「复制下载地址」可见：单选按 [`TaskMenuFacts::can_copy_url`]；多选时「复制磁力链接」
@@ -623,10 +649,12 @@ pub(crate) fn task_menu_facts_for(store: &TaskStore, key: &RowKey) -> Option<Tas
         is_bt: is_bt_url(&row.url),
         url_replaceable: is_replaceable_url(&row.url),
         is_browser_only: is_browser_only_url(&row.url),
+        replayable_request: row.request_method.is_empty() && !is_browser_only_url(&row.origin_url),
         is_plugin_retry_error: row.state == TaskState::Failed
             && row.group_id.is_empty()
             && row.error_message.starts_with(PLUGIN_ERROR_PREFIX),
         file_missing: row.is_file_missing(),
+        is_torrent_file: is_torrent_artifact_name(&row.name),
         is_seeding: row.is_seeding(),
         can_resume_seeding: row.can_resume_seeding(),
         bt_sequential: row.bt_sequential,
@@ -646,6 +674,7 @@ pub(crate) enum MenuEntry {
     OpenFolder,
     /// 复制文件：产物以文件写入系统剪贴板（条件同 [`MenuEntry::OpenFile`]）。
     CopyFile,
+    CreateFromTorrent,
     /// Edit all supported properties of a single local task.
     EditTask,
     Redownload,
@@ -669,7 +698,7 @@ pub(crate) enum MenuEntry {
 /// 多选时每一项都要求对**全部**选中任务成立（交集语义），resume/pause 例外
 /// ——只要选中集合中**存在**一个可恢复/可暂停的任务就显示（与工具栏按钮行为
 /// 一致：命令按 `task_command` 逐项生成，不适用状态的任务（如已完成任务的「继续」）被跳过）。
-pub(crate) fn context_menu_items(selection: &[TaskMenuFacts]) -> Vec<MenuEntry> {
+fn context_menu_items(selection: &[TaskMenuFacts], torrent_import_enabled: bool) -> Vec<MenuEntry> {
     if selection.is_empty() {
         return Vec::new();
     }
@@ -696,15 +725,17 @@ pub(crate) fn context_menu_items(selection: &[TaskMenuFacts]) -> Vec<MenuEntry> 
         items.push(MenuEntry::CopyFile);
     }
     if let [only] = selection
+        && torrent_import_enabled
+        && only.can_create_from_torrent()
+    {
+        items.push(MenuEntry::CreateFromTorrent);
+    }
+    if let [only] = selection
         && only.is_local
     {
         items.push(MenuEntry::EditTask);
     }
-    if selection.iter().all(|task| {
-        task.is_local
-            && matches!(task.state, TaskState::Completed | TaskState::Failed)
-            && !task.is_torrent_sentinel
-    }) {
+    if selection.iter().all(TaskMenuFacts::can_redownload) {
         items.push(MenuEntry::Redownload);
     }
     if copy_url_visible(selection) {
@@ -766,8 +797,9 @@ pub(crate) fn pause_targets_only_seeds(selection: &[TaskMenuFacts]) -> bool {
 pub(crate) fn task_menu_entries(
     selection: &[TaskMenuFacts],
     plugin_commands: usize,
+    torrent_import_enabled: bool,
 ) -> Vec<MenuEntry> {
-    let mut items = context_menu_items(selection);
+    let mut items = context_menu_items(selection, torrent_import_enabled);
     if items.is_empty() {
         return items;
     }
@@ -3373,11 +3405,16 @@ impl DownloadTableDelegate {
     }
 
     /// 任务行右键菜单：按 [`task_menu_entries`] 的纯函数结果逐项渲染。
-    fn task_context_menu(&self, menu: PopupMenu, destructive: Hsla) -> PopupMenu {
+    fn task_context_menu(&self, menu: PopupMenu, destructive: Hsla, cx: &App) -> PopupMenu {
         let Some((selected, facts)) = self.selected_menu_facts() else {
             return menu;
         };
-        task_menu_entries(&facts, self.plugin_commands.len())
+        let torrent_import_enabled = self
+            .host
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+            .is_some_and(|host| host.read(cx).torrent_import_enabled(cx));
+        task_menu_entries(&facts, self.plugin_commands.len(), torrent_import_enabled)
             .into_iter()
             .fold(menu, |menu, entry| {
                 self.apply_menu_entry(menu, entry, &selected, &facts, destructive)
@@ -3393,6 +3430,11 @@ impl DownloadTableDelegate {
         destructive: Hsla,
     ) -> PopupMenu {
         match entry {
+            MenuEntry::CreateFromTorrent => menu.menu_with_icon(
+                self.strings.create_from_torrent.clone(),
+                FluxIcon::Download,
+                Box::new(crate::actions::CreateFromTorrentSelected),
+            ),
             MenuEntry::Resume => menu.menu_with_icon(
                 if resume_targets_only_seeds(facts) {
                     self.strings.resume_seeding.clone()
@@ -4177,7 +4219,7 @@ impl TableDelegate for DownloadTableDelegate {
                     self.select_task_for_context_menu(key);
                     cx.notify();
                 }
-                self.task_context_menu(menu, active_theme(cx).tokens().colors.destructive)
+                self.task_context_menu(menu, active_theme(cx).tokens().colors.destructive, cx)
             }
             Some(
                 VisibleRow::GroupDir { .. } | VisibleRow::GroupHeader { .. } | VisibleRow::Ghost(_),
@@ -5532,6 +5574,9 @@ impl DownloadView {
                         (&interactive_start, &on_user_started)
                     {
                         cx.update(|cx| match &result {
+                            Ok(DownloadsResult::RestartedInPlace) => {
+                                hook(UserStartIntent::RestartSucceeded(task_id.clone()), cx);
+                            }
                             Ok(result) if *creates_new => {
                                 let created = result.created_task_ids();
                                 if let [created_id] = created.as_slice() {
@@ -5643,6 +5688,89 @@ mod tests {
         let mut delegate = DownloadTableDelegate::new(strings, store);
         delegate.refresh_view();
         Ok(delegate)
+    }
+
+    #[test]
+    fn redownload_in_place_confirms_the_original_tasks_start() -> Result<(), I18nError> {
+        use std::{cell::RefCell, sync::Arc};
+
+        use gpui::{AppContext as _, TestApp};
+        use gpui_component::Root;
+
+        use crate::{
+            DownloadView, DownloadsPort, DownloadsResult, PortFuture, UserStartIntent,
+            pages::downloads::DownloadHostActions,
+        };
+
+        struct RestartPort;
+        impl DownloadsPort for RestartPort {
+            fn execute(&self, command: DownloadsCommand) -> PortFuture<DownloadsResult> {
+                Box::pin(async move {
+                    Ok(match command {
+                        DownloadsCommand::Redownload(..) => DownloadsResult::RestartedInPlace,
+                        _ => DownloadsResult::Unit,
+                    })
+                })
+            }
+        }
+
+        let catalog = I18nCatalog::load_embedded()?;
+        let mut app = TestApp::new();
+        let translator = app.update(|cx| {
+            gpui_component::init(cx);
+            fluxdown_ui_theme::init(cx);
+            cx.new(|_| catalog.translator("en"))
+        });
+        let started = Rc::new(RefCell::new(Vec::new()));
+        let mut downloads = None;
+        let mut window = app.open_window(|window, cx| {
+            let view =
+                cx.new(|cx| DownloadView::new(translator, Arc::new(RestartPort), window, cx));
+            downloads = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = downloads.expect("download view");
+        window.update(|_, _, cx| {
+            view.update(cx, |view, cx| {
+                view.replace_snapshot(
+                    &fluxdown_protocol::AgentSnapshot {
+                        daemon_connected: true,
+                        ..Default::default()
+                    },
+                    cx,
+                );
+                view.set_host_actions(DownloadHostActions {
+                    on_user_started: Some(Rc::new({
+                        let started = started.clone();
+                        move |intent, _| started.borrow_mut().push(intent)
+                    })),
+                    ..DownloadHostActions::default()
+                });
+                let request = serde_json::from_value(serde_json::json!({
+                    "url": "https://example.test/shared.bin"
+                }))
+                .expect("redownload request");
+                view.execute_commands(
+                    vec![DownloadsCommand::Redownload(
+                        Box::new(request),
+                        "finished".into(),
+                    )],
+                    cx,
+                );
+            });
+        });
+        app.run_until_parked();
+        assert_eq!(
+            started.borrow().as_slice(),
+            [
+                UserStartIntent::RestartRequested {
+                    task_id: "finished".into(),
+                    replaces_task: true,
+                },
+                UserStartIntent::RestartSucceeded("finished".into()),
+            ]
+        );
+        Ok(())
     }
 
     #[test]
@@ -7462,6 +7590,58 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn duplicate_download_refreshes_completed_status_without_changing_row_order()
+    -> Result<(), I18nError> {
+        let mut delegate = delegate(&[3, 3, 2])?;
+        delegate.set_filter(TableFilter::Download(DownloadFilter::status(
+            DownloadStatusFilter::Completed,
+        )));
+        delegate.refresh_view();
+        let before = delegate.visible_task_keys();
+        let mut task: fluxdown_protocol::TaskDto = serde_json::from_value(serde_json::json!({
+            "taskId": "t0", "url": "https://example.com/file", "fileName": "f0.bin",
+            "saveDir": "/tmp", "status": 3, "downloadedBytes": 0, "totalBytes": 1,
+            "createdAt": "100", "queueId": "main", "duplicateDownload": true
+        }))
+        .expect("task");
+        let row = DownloadTaskView::local(&task, None, false);
+
+        assert_eq!(
+            delegate.status_label(&delegate.store.local()[0]).as_ref(),
+            delegate.strings.status_completed.as_ref()
+        );
+        delegate.store.set_local(0, row);
+        assert!(delegate.refresh_view());
+        assert_eq!(delegate.visible_task_keys(), before);
+        let rows = delegate.store.local();
+        assert_eq!(
+            delegate.status_label(&rows[0]).as_ref(),
+            "Duplicate download"
+        );
+        assert_eq!(
+            delegate
+                .strings
+                .task_status_text(&rows[0], &delegate.store)
+                .as_ref(),
+            "Duplicate download"
+        );
+
+        task.file_missing = true;
+        let missing = DownloadTaskView::local(&task, None, false);
+        assert_eq!(
+            delegate.status_label(&missing).as_ref(),
+            delegate.strings.status_file_missing.as_ref()
+        );
+        task.status = 2;
+        let paused = DownloadTaskView::local(&task, None, false);
+        assert_eq!(
+            delegate.status_label(&paused).as_ref(),
+            delegate.strings.status_paused.as_ref()
+        );
+        Ok(())
+    }
+
     fn paired_delegates(
         statuses: &[i32],
     ) -> Result<(DownloadTableDelegate, DownloadTableDelegate), I18nError> {
@@ -8316,14 +8496,17 @@ mod tests {
 #[cfg(test)]
 mod context_menu_tests {
     use super::{
-        MenuEntry, PLUGIN_ERROR_PREFIX, ShareLink, TaskMenuFacts, context_menu_items,
-        force_recheck_visible, is_bt_url, is_replaceable_url, move_storage_visible,
-        pause_targets_only_seeds, piece_picking_checked, piece_picking_order_targets,
-        piece_picking_toggle_target, resume_targets_only_seeds, super_seeding_checked,
-        super_seeding_targets, super_seeding_toggle_target, super_seeding_visible,
-        task_limits_visible, task_menu_entries,
+        MenuEntry, PLUGIN_ERROR_PREFIX, ShareLink, TaskMenuFacts, force_recheck_visible, is_bt_url,
+        is_replaceable_url, move_storage_visible, pause_targets_only_seeds, piece_picking_checked,
+        piece_picking_order_targets, piece_picking_toggle_target, resume_targets_only_seeds,
+        super_seeding_checked, super_seeding_targets, super_seeding_toggle_target,
+        super_seeding_visible, task_limits_visible, task_menu_entries,
     };
     use crate::model::TaskState;
+
+    fn context_menu_items(selection: &[TaskMenuFacts]) -> Vec<MenuEntry> {
+        super::context_menu_items(selection, true)
+    }
 
     fn task(is_local: bool, state: TaskState) -> TaskMenuFacts {
         TaskMenuFacts {
@@ -8339,11 +8522,72 @@ mod context_menu_tests {
             bt_super_seeding: false,
             url_replaceable: true,
             is_browser_only: false,
+            replayable_request: true,
             is_plugin_retry_error: false,
             file_missing: false,
+            is_torrent_file: false,
             is_seeding: false,
             can_resume_seeding: false,
             share_link: ShareLink::Url,
+        }
+    }
+
+    #[test]
+    fn torrent_import_requires_one_completed_present_torrent_artifact() {
+        let mut torrent = task(true, TaskState::Completed);
+        torrent.is_torrent_file = true;
+        let capable = task_menu_entries(&[torrent], 0, true);
+        assert!(capable.contains(&MenuEntry::CreateFromTorrent));
+        assert!(capable.contains(&MenuEntry::CopyFile));
+        let legacy = task_menu_entries(&[torrent], 0, false);
+        assert!(!legacy.contains(&MenuEntry::CreateFromTorrent));
+        assert!(legacy.contains(&MenuEntry::CopyFile));
+        assert!(!context_menu_items(&[torrent, torrent]).contains(&MenuEntry::CreateFromTorrent));
+        torrent.file_missing = true;
+        assert!(!context_menu_items(&[torrent]).contains(&MenuEntry::CreateFromTorrent));
+        torrent.file_missing = false;
+        torrent.state = TaskState::Paused;
+        assert!(!context_menu_items(&[torrent]).contains(&MenuEntry::CreateFromTorrent));
+        torrent.state = TaskState::Completed;
+        torrent.is_local = false;
+        assert!(!context_menu_items(&[torrent]).contains(&MenuEntry::CreateFromTorrent));
+        torrent.is_local = true;
+        torrent.is_torrent_file = false;
+        assert!(!context_menu_items(&[torrent]).contains(&MenuEntry::CreateFromTorrent));
+    }
+
+    #[test]
+    fn torrent_import_menu_excludes_bt_downloads_and_invalid_artifact_names() {
+        use fluxdown_protocol::TaskDto;
+
+        use super::task_menu_facts_for;
+        use crate::model::{DownloadTaskView, RowKey, TaskStore};
+
+        let store = TaskStore::default();
+        for (id, url, name, eligible) in [
+            ("valid", "https://example.test/file", "film.ToRrEnT", true),
+            ("dotfile", "https://example.test/file", ".torrent", false),
+            (
+                "path",
+                "https://example.test/file",
+                "dir/film.torrent",
+                false,
+            ),
+            ("bt", "magnet:?xt=urn:btih:hash", "film.torrent", false),
+        ] {
+            let dto: TaskDto = serde_json::from_value(serde_json::json!({
+                "taskId": id, "url": url, "fileName": name,
+                "saveDir": "/downloads", "status": 3, "downloadedBytes": 1, "totalBytes": 1,
+                "createdAt": "1", "queueId": "main", "checksum": "",
+            }))
+            .expect("completed task");
+            store.push_local(DownloadTaskView::local(&dto, None, false));
+            let facts = task_menu_facts_for(&store, &RowKey::Local(id.into())).expect("facts");
+            assert_eq!(
+                task_menu_entries(&[facts], 0, true).contains(&MenuEntry::CreateFromTorrent),
+                eligible,
+                "{id}"
+            );
         }
     }
 
@@ -8571,13 +8815,26 @@ mod context_menu_tests {
     }
 
     #[test]
-    fn torrent_sentinel_and_remote_tasks_cannot_redownload() {
+    fn only_local_replayable_tasks_can_redownload() {
         let mut sentinel = task(true, TaskState::Completed);
         sentinel.is_torrent_sentinel = true;
         assert!(!context_menu_items(&[sentinel]).contains(&MenuEntry::Redownload));
 
         let remote = task(false, TaskState::Completed);
         assert!(!context_menu_items(&[remote]).contains(&MenuEntry::Redownload));
+
+        let mut browser_only = task(true, TaskState::Completed);
+        browser_only.is_browser_only = true;
+        assert!(!context_menu_items(&[browser_only]).contains(&MenuEntry::Redownload));
+
+        for state in [TaskState::Completed, TaskState::Failed] {
+            let mut task = task(true, state);
+            assert!(context_menu_items(&[task]).contains(&MenuEntry::Redownload));
+            task.replayable_request = false;
+            assert!(!context_menu_items(&[task]).contains(&MenuEntry::Redownload));
+            task.file_missing = true;
+            assert!(!context_menu_items(&[task]).contains(&MenuEntry::Redownload));
+        }
     }
 
     #[test]
@@ -8882,7 +9139,7 @@ mod context_menu_tests {
     #[test]
     fn select_all_and_plugin_commands_sit_before_delete_group() {
         let selection = [task(true, TaskState::Completed)];
-        let items = task_menu_entries(&selection, 2);
+        let items = task_menu_entries(&selection, 2, true);
         let pos = |entry: MenuEntry| items.iter().position(|e| *e == entry);
         let (select_all, p0, p1, delete) = (
             pos(MenuEntry::SelectAll),
@@ -8899,11 +9156,11 @@ mod context_menu_tests {
         assert_eq!(items[p1 + 1], MenuEntry::Separator);
         assert_eq!(items[p1 + 2], MenuEntry::Delete);
 
-        let none = task_menu_entries(&selection, 0);
+        let none = task_menu_entries(&selection, 0, true);
         assert!(none.contains(&MenuEntry::SelectAll));
         assert!(!none.iter().any(|e| matches!(e, MenuEntry::Plugin(_))));
-        assert!(task_menu_entries(&[], 0).is_empty());
-        assert!(task_menu_entries(&[], 3).is_empty());
+        assert!(task_menu_entries(&[], 0, true).is_empty());
+        assert!(task_menu_entries(&[], 3, true).is_empty());
     }
 }
 

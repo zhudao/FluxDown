@@ -22,17 +22,25 @@ public enum HostMethod {
     /// 任务整个生命周期的持久化速度曲线与统计（`{taskId}` → `TaskSpeedHistory?`，`null` = 无记录）。
     public static let daemonTaskSpeedHistory = "daemon.task.speedHistory"
     public static let daemonTaskCreate = "daemon.task.create"
+    /// 从当前主机已下载的普通 `.torrent` 产物交互建 BT 任务（`TaskIdParams` → `CreatedTask`）。
+    public static let daemonTaskCreateFromTorrent = "daemon.task.createFromTorrent"
+    public static let daemonTaskPreflightCreate = "daemon.task.preflightCreate"
     public static let daemonTaskPause = "daemon.task.pause"
     public static let daemonTaskResume = "daemon.task.resume"
     public static let daemonTaskRename = "daemon.task.rename"
     /// 更换任务下载源地址（`{taskId, url}`，语义同旧 `PUT /api/v1/tasks/{id}/url`）。
     public static let daemonTaskChangeUrl = "daemon.task.changeUrl"
+    // 仅供本机 agent 调用，网关不转发。
+    public static let daemonTaskRenewOffline = "daemon.task.renewOffline"
+    public static let daemonTaskOfflineRenewalTarget = "daemon.task.offlineRenewalTarget"
     /// 修改任务线程数（`SetTaskSegmentsParams`），已下进度保留；完成或不存在的任务返回 `not-found`。
     public static let daemonTaskSetSegments = "daemon.task.setSegments"
     public static let daemonTaskDelete = "daemon.task.delete"
     public static let daemonTaskPauseAll = "daemon.task.pauseAll"
     public static let daemonTaskResumeAll = "daemon.task.resumeAll"
     public static let daemonTaskRescan = "daemon.task.rescan"
+    /// 由 Rust 会话重新下载流程使用。`recreateIfPresent` 时返回是否需要重建任务。
+    public static let daemonTaskRestartFile = "daemon.task.restartFile"
     public static let daemonTaskSetSeedLimits = "daemon.task.setSeedLimits"
     /// 修改 BT 任务选片方式（`SetTaskPiecePickingParams`，缺省字段不变）；不存在或非 BT 返回 `notFound`。
     public static let daemonTaskSetPiecePicking = "daemon.task.setPiecePicking"
@@ -394,6 +402,7 @@ public enum HostCapability {
     public static let daemonWebhooks = "daemon.webhooks"
     public static let daemonSelections = "daemon.selections"
     public static let daemonFiles = "daemon.files"
+    public static let daemonCreateFromTorrent = "daemon.createFromTorrent"
     public static let agentGateway = "agent.gateway"
     public static let agentAuth = "agent.auth"
     public static let agentSync = "agent.sync"

@@ -125,8 +125,15 @@ pub enum DownloadsCommand {
     BtGuardEvidence {
         ip_group: String,
     },
+    /// Read the saved task row without depending on delivery of task table events.
+    ReadPersistedTask {
+        task_id: String,
+    },
     /// Unified task properties editor snapshot.
     TaskEditInfo {
+        task_id: String,
+    },
+    TaskRecoverySource {
         task_id: String,
     },
     /// Save changed properties in one optimistic transaction.
@@ -177,17 +184,22 @@ pub enum DownloadsCommand {
     VerifyTask {
         task_id: String,
     },
-    /// 已完成任务的文件哈希（`daemon.task.hash`，慢方法）：结果为
-    /// [`DownloadsResult::TaskHash`]；同一任务计算在途时为 `conflict`。
+    /// 已完成任务的文件哈希（`daemon.task.hash`，慢方法）。提供期望值时由主机读盘核对。
+    /// 结果为 [`DownloadsResult::TaskHash`]；同一任务计算在途时为 `conflict`。
     HashTask {
         task_id: String,
         algorithm: String,
+        expected_hex: Option<String>,
     },
     /// BT 任务的分享材料（`daemon.task.torrentShare`）：结果为
     /// [`DownloadsResult::TorrentShare`]。
     TorrentShare {
         task_id: String,
         include_torrent: bool,
+    },
+    /// Create a BT task from a completed torrent artifact on the service host.
+    CreateFromTorrent {
+        task_id: String,
     },
     /// BT 任务文件表（`daemon.task.btFiles`），详情「文件」页签轮询；结果为
     /// [`DownloadsResult::BtFiles`]。
@@ -299,7 +311,10 @@ pub enum DownloadsCommand {
     },
     ResolveSelection(fluxdown_protocol::SelectionResolutionDto),
     /// 外部捕获确认 / 忽略；确认时携带表单产出的建任务参数，由 agent 与捕获原请求合并。
-    CaptureResolve(Box<fluxdown_protocol::CaptureResolveParams>),
+    CaptureResolve(
+        Box<fluxdown_protocol::CaptureResolveParams>,
+        Option<crate::submission::CaptureSendBoundary>,
+    ),
     /// 只读插件清单预解析；外部捕获上下文仍由 agent 持有。
     ResolvePreview {
         request: Box<fluxdown_protocol::CreateTaskRequest>,
@@ -324,6 +339,8 @@ pub enum DownloadsCommand {
     DefaultFileExists {
         file_name: String,
     },
+    /// Advisory duplicate URL and destination checks for the single-link download draft.
+    PreflightCreate(fluxdown_protocol::TaskCreatePreflightParams),
     /// 经 FluxCloud 把链接下发到账号内另一台设备（`agent.remote.dispatch`）。
     RemoteDispatch(RemoteDispatchParams),
     /// 下发到局域网已配对设备（`agent.link.dispatch`）。
@@ -392,12 +409,24 @@ impl DownloadsCommand {
     }
 }
 
+/// Only `origin` is safe for display; `url` is for explicit open/copy actions.
+pub struct BrowserRecoverySource {
+    pub task_url: String,
+    pub url: String,
+    pub origin: String,
+    pub first_request: bool,
+}
+
 pub enum DownloadsResult {
     Unit,
+    /// `Redownload` restarted the original task without creating a replacement.
+    RestartedInPlace,
     /// 实际移除的未完成任务数，不含跳过项。
     CleanedUnfinished(usize),
     Value(serde_json::Value),
+    PersistedTask(Box<TaskDto>),
     TaskEditInfo(Box<fluxdown_protocol::TaskEditSnapshot>),
+    TaskRecoverySource(Option<BrowserRecoverySource>),
     TaskActivity(TaskActivityPage),
     /// 无记录（从未下载或已重新下载重置）时为 `None`。
     TaskSpeedHistory(Option<fluxdown_protocol::TaskSpeedHistoryDto>),
@@ -413,13 +442,15 @@ pub enum DownloadsResult {
     BtGuardEvidence(BtGuardEvidence),
     /// Rare, metadata-heavy payload stays boxed so every command result remains small.
     Preview(Box<fluxdown_protocol::ResolvePreviewResponse>),
+    /// Read-only advisory result for [`DownloadsCommand::PreflightCreate`].
+    CreatePreflight(fluxdown_protocol::TaskCreatePreflightResult),
     /// `FileIcon` 的 PNG 字节。
     FileIcon(Vec<u8>),
     /// `CreateMany` 的逐条结果（与请求条目同序）。
     CreateMany(fluxdown_protocol::DaemonCreateTasksResult),
     /// `VerifyTask` 的校验报告。
     TaskVerify(fluxdown_protocol::TaskVerifyResult),
-    /// `HashTask` 写入的文件哈希（`algo=hex`）。
+    /// `HashTask` 写入的文件哈希（`algo=hex`）及可选的主机核对结果。
     TaskHash(fluxdown_protocol::TaskHashResult),
     /// `TorrentShare` 的磁力链接与（按需）已解码的 `.torrent` 字节。
     TorrentShare(TorrentShare),

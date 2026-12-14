@@ -23,6 +23,11 @@ struct TaskMenuItems: View {
                 Button(L("openFile"), systemImage: FluxSymbol.openFile) { actions.open(task) }
                 Button(L("mobileShowInFiles"), systemImage: FluxSymbol.folder) { actions.showInFiles(task) }
             }
+            #if FULL_FLAVOR
+            if actions.canCreateFromTorrent(task) {
+                Button(L("createFromTorrentAction"), systemImage: FluxSymbol.bitTorrent) { actions.createFromTorrent(task) }
+            }
+            #endif
             if status == .paused || status == .failed || task.presentsResumeSeeding {
                 Button(L("resume"), systemImage: FluxSymbol.resume) { actions.resume([task.taskId]) }
             }
@@ -48,7 +53,7 @@ struct TaskMenuItems: View {
         }
         piecePickingSection
         Section {
-            if actions.canRedownload(task) {
+            if task.canRedownload {
                 Button(L("redownloadTask"), systemImage: FluxSymbol.retry) { actions.confirmRedownload(task) }
             }
             Button(L("copyUrl"), systemImage: FluxSymbol.copy) { actions.copyLink(task) }
@@ -228,12 +233,12 @@ private struct TaskActionDialogs: ViewModifier {
                 isPresented: binding { if case .redownload = $0 { return true } else { return false } },
                 presenting: actions.dialog
             ) { dialog in
-                if case let .redownload(task) = dialog {
+                if case let .redownload(task, owner) = dialog {
                     Button(L("cancel"), role: .cancel) {}
-                    Button(L("redownloadTask")) { actions.redownload(task) }
+                    Button(L("redownloadTask")) { actions.redownload(task, owner: owner) }
                 }
             } message: { dialog in
-                if case let .redownload(task) = dialog {
+                if case let .redownload(task, _) = dialog {
                     Text(L("mobileRedownloadMessage", ["fileName": task.fileName]))
                 }
             }
@@ -256,18 +261,22 @@ private struct TaskActionDialogs: ViewModifier {
                 presenting: actions.dialog
             ) { dialog in
                 if case let .changeUrl(task) = dialog {
-                    TextField(L("urlPlaceholder"), text: $text)
+                    TextField(L("webChangeUrlPlaceholder"), text: $text)
                         .keyboardType(.URL)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                     Button(L("cancel"), role: .cancel) {}
                     Button(L("confirm")) { actions.submitChangeUrl(task, to: text) }
                 }
+            } message: { dialog in
+                if case let .changeUrl(task) = dialog {
+                    Text(L(task.protocol == .ftp ? "webChangeUrlRestartHint" : "webChangeUrlProgressHint"))
+                }
             }
             .onChange(of: actions.dialog?.id) {
                 switch actions.dialog {
                 case let .rename(task)?: text = task.fileName
-                case let .changeUrl(task)?: text = task.shareUrl
+                case .changeUrl?: text = ""
                 default: break
                 }
             }

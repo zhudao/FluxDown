@@ -305,8 +305,10 @@ impl fluxdown_ui_offline::OfflinePort for AgentOfflinePort {
             Some(fluxdown_protocol::CaptureResolveParams {
                 transaction_id,
                 accepted: false,
+                file_name_explicit: false,
                 failed: true,
                 disable_category_route: true,
+                route_target: None,
                 request: None,
             }),
         );

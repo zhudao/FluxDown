@@ -1116,6 +1116,33 @@ struct DownloadsRowModelTests {
         #expect(try item(makeTask("a", .paused, downloaded: 5, total: 10)).ringProgress == 0.5)
     }
 
+    @Test func missingFilesOfferRingAndVoiceOverActionsOnlyForReplayableLinks() throws {
+        func row(_ url: String, missing: Bool = true) throws -> TaskItem {
+            try firstItem(derive(makeState([makeTask("a", .completed, url: url, missing: missing)])))
+        }
+        func expectNoRedownload(_ url: String) throws {
+            let item = try row(url)
+            #expect(item.visual == .missing)
+            #expect(item.ring == nil)
+            #expect(item.accessibilityRingAction == nil)
+            #expect(try row(url, missing: false).ring == .open)
+        }
+        for url in ["blob:https://example.com/test", "data:text/plain,test", "torrent-file://test"] {
+            try expectNoRedownload(url)
+        }
+        #if !FULL_FLAVOR
+        try expectNoRedownload("magnet:?xt=urn:btih:0123456789012345678901234567890123456789")
+        #endif
+
+        let replayable = try row("https://example.com/test")
+        #expect(replayable.ring == .redownload)
+        #expect(replayable.accessibilityRingAction == .redownload)
+
+        let loading = try firstItem(derive(makeState([makeTask("a", .preparing)])))
+        #expect(loading.ring == .preparing)
+        #expect(loading.accessibilityRingAction == nil)
+    }
+
     @Test func etaOnlyWhileDownloadingWithKnownSpeedAndSize() throws {
         let task = makeTask("a", .downloading, downloaded: 100, total: 1100)
         #expect(try firstItem(derive(makeState([task], speeds: ["a": 100]))).eta == 10)
@@ -1130,6 +1157,17 @@ struct DownloadsRowModelTests {
         let first = deriver.derive(input, nowMs: 1, interactionMs: 0)
         let second = deriver.derive(input, nowMs: 2, interactionMs: 0)
         #expect(first.list == second.list)
+    }
+
+    @Test func directoryOverridesMisleadingExtensionAndBtFallback() throws {
+        for (name, kind) in [("Season.mkv", FileKind.video), ("seed.torrent", .torrent), ("Season", .torrent)] {
+            var task = makeTask("a", .completed, name: name, url: "magnet:?xt=urn:btih:1")
+            let file = try firstItem(derive(makeState([task])))
+            #expect(file.kind == kind)
+            task.isDirectory = true
+            let directory = try firstItem(derive(makeState([task])))
+            #expect(directory.kind == .directory)
+        }
     }
 
     @Test func btMagnetWithUnknownExtensionUsesTorrentIcon() throws {
@@ -1215,6 +1253,19 @@ struct DownloadsRowTextTests {
         #expect(try line(makeTask("a", .completed, missing: true)) == StatusLine(text: "statusFileMissing", tone: .warning))
         #expect(try line(makeTask("a", .failed, error: "\n  connection reset \nsecond line")) == StatusLine(text: "statusError · connection reset", tone: .failure))
         #expect(try line(makeTask("a", .failed)) == StatusLine(text: "statusError", tone: .failure))
+    }
+
+    @Test func duplicateDownloadRemainsCompletedAndPreservesMissingFileWarning() throws {
+        var duplicate = makeTask("a", .completed, downloaded: 10, total: 10, completedAt: 100)
+        duplicate.duplicateDownload = true
+        let completed = try item(duplicate)
+        #expect(completed.ring == .open)
+        #expect(echo.status(completed, fields: allFields) == StatusLine(text: "statusDuplicateDownload", tone: .secondary))
+
+        duplicate.fileMissing = true
+        let missing = try item(duplicate)
+        #expect(missing.ring == .redownload)
+        #expect(echo.status(missing, fields: allFields) == StatusLine(text: "statusFileMissing · statusDuplicateDownload", tone: .warning))
     }
 
     #if FULL_FLAVOR

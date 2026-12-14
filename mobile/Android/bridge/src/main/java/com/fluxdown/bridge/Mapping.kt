@@ -167,12 +167,14 @@ internal fun TaskDto.toCore() = Task(
     downloadedBytes = downloadedBytes,
     totalBytes = totalBytes,
     errorMessage = errorMessage,
+    offlineFailureRevision = offlineFailureRevision,
     createdAt = createdAt,
     completedAt = completedAt,
     queueId = queueId,
     groupId = groupId,
     rssSourceId = rssSourceId,
     fileMissing = fileMissing,
+    isDirectory = isDirectory,
     autoRoute = autoRoute,
     sourceBytes = SourceBytes(cdn = sourceCdn, proxy = sourceProxy, nic = sourceNic),
     uploadedBytes = uploadedBytes,
@@ -184,6 +186,8 @@ internal fun TaskDto.toCore() = Task(
     btDownloadLimitBps = btDownloadLimitBps,
     seedUploadLimitBps = seedUploadLimitBps,
     btSuperSeeding = btSuperSeeding,
+    duplicateDownload = duplicateDownload,
+    requestMethod = requestMethod,
 )
 
 internal fun SegmentDto.toCore() = Segment(
@@ -461,11 +465,22 @@ internal fun CreateTaskRequest.toDto() = CreateTaskRequestDto(
     saveSiteAuth = saveSiteAuth,
     offeredSaveDir = offeredSaveDir,
     unattended = unattended,
+    freshDownload = freshDownload,
+    hlsHint = hlsHint,
+    nameIsHint = nameIsHint,
 )
 
 internal fun ImportBatch.toDto() = ImportBatchDto(
     common = common.toDto(),
-    items = items.map { ImportItemDto(url = it.url, fileName = it.fileName, checksum = it.checksum) },
+    items = items.map {
+        ImportItemDto(
+            url = it.url,
+            fileName = it.fileName,
+            checksum = it.checksum,
+            hlsHint = it.hlsHint,
+            nameIsHint = it.nameIsHint,
+        )
+    },
 )
 
 /** 单条拒绝没有文案（`message` 只带违规字段名）：空串按「无说明」处理，由 reason / code 兜底。 */

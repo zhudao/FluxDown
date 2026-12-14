@@ -18,6 +18,33 @@ import org.junit.Test
 
 /** 外部唤起载荷解析与免打扰建任务计划。 */
 class ExternalDownloadTest {
+    @Test fun onlyExplicitMediaOnTheOriginalHttpUrlReachesSilentCreation() {
+        val url = "https://cdn.example/play?sign=a%2Fb+c"
+        val media = ExternalIntake.fromView(
+            url,
+            fileName = "clip.mp4",
+            userAgent = "Browser",
+            referer = "https://cdn.example/watch",
+            headersJson = """{"User-Agent":"Browser"}""",
+            routingHintsJson = """{"pageReferrer":true,"fallbackUserAgent":true}""",
+            hlsHint = "1",
+        )!!
+        val plan = SilentCapture.plan(media, state(mapOf(SilentCapture.SILENT_PREF to true)))!!
+        assertEquals(url, plan.request.url)
+        assertEquals("clip.mp4", plan.request.fileName)
+        assertEquals("https://cdn.example/watch", plan.request.referrer)
+        assertEquals(mapOf("User-Agent" to "Browser"), plan.request.headers)
+        assertTrue(media.pageReferrerHint)
+        assertTrue(media.fallbackUserAgentHint)
+        assertTrue(plan.request.hlsHint)
+        assertTrue(plan.request.nameIsHint)
+        assertFalse(ExternalIntake.fromView(url, fileName = "stations.m3u")!!.hlsHint)
+        assertFalse(ExternalIntake.fromView(url, hlsHint = "0")!!.hlsHint)
+        assertFalse(ExternalIntake.fromView("magnet:?xt=urn:btih:abc", hlsHint = "1")!!.hlsHint)
+        assertFalse(ExternalIntake.fromView("text $url", hlsHint = "1")!!.hlsHint)
+        assertFalse(ExternalIntake.fromView(url + "x".repeat(ExternalIntake.MAX_URL_LEN), hlsHint = "1")!!.hlsHint)
+    }
+
     // ── 浏览器「外部下载器」VIEW ──
 
     @Test fun viewCarriesBrowserExtrasAsRequestContext() {
@@ -57,6 +84,27 @@ class ExternalDownloadTest {
         assertEquals(mapOf("X-T" to "1", "User-Agent" to "UA/1"), noUaInJson.headers)
         // 损坏的请求头 JSON 整体丢弃，不影响其余字段。
         assertEquals(mapOf("User-Agent" to "UA/1"), ExternalIntake.fromView("https://h.test/x", userAgent = "UA/1", headersJson = "{oops")!!.headers)
+    }
+
+    @Test fun extensionIntentDirectoryOverridesCaptureRulesAndKeepsLocalContext() {
+        val dir = "/storage/emulated/0/下载  📁"
+        val parsed = ExternalIntake.fromView(
+            "https://cdn.test/file.zip",
+            fileName = "sub/file.zip",
+            saveDir = dir,
+            cookie = "sid=1",
+            referer = "https://origin.test/page",
+            headersJson = """{"Authorization":"Bearer secret"}""",
+        )!!
+        assertEquals(dir, parsed.saveDir)
+        assertEquals("file.zip", parsed.fileName)
+        assertEquals("sid=1", parsed.cookies)
+        assertEquals("https://origin.test/page", parsed.referrer)
+        assertEquals("Bearer secret", parsed.headers["Authorization"])
+        val otherwisePortable = parsed.copy(cookies = "", referrer = "", headers = emptyMap())
+        assertNull(CaptureDeviceRules.targetId("zip=link:other", otherwisePortable))
+        assertFalse(CaptureDeviceRules.canDispatch(otherwisePortable))
+        assertNull(SilentCapture.plan(parsed, state(mapOf(SilentCapture.SILENT_PREF to true))))
     }
 
     // ── fluxdown://download 协议 ──
@@ -99,6 +147,7 @@ class ExternalDownloadTest {
         val planned = SilentCapture.plan(explicit, state(prefs))!!.request
         assertEquals(dir, planned.saveDir)
         assertEquals("file.zip", planned.fileName)
+        assertTrue(planned.nameIsHint)
         assertFalse(planned.startPaused)
         assertNull(planned.offeredSaveDir)
         val noDir = SilentCapture.plan(ExternalIntake.fromView("$link&autoStart=1")!!, state(prefs))!!.request
@@ -170,6 +219,16 @@ class ExternalDownloadTest {
     @Test fun silentPlanRequiresPreference() {
         assertNull(SilentCapture.plan(video, state(emptyMap())))
         assertNull(SilentCapture.plan(video, state(mapOf(SilentCapture.SILENT_PREF to false))))
+    }
+
+    @Test fun silentPlanUsesBrowserFilenameAsProvisional() {
+        val state = state(mapOf(SilentCapture.SILENT_PREF to true))
+        val capture = ExternalIntake.fromView("https://example.com/file", fileName = "browser.zip")!!
+        val request = SilentCapture.plan(capture, state)!!.request
+        assertEquals("browser.zip", request.fileName)
+        assertTrue(request.nameIsHint)
+        val withoutName = ExternalIntake.fromView(capture.url)!!
+        assertFalse(SilentCapture.plan(withoutName, state)!!.request.nameIsHint)
     }
 
     @Test fun silentPlanSaveDirPrecedence() {

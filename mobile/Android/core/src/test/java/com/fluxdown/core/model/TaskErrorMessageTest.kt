@@ -31,6 +31,21 @@ class TaskErrorMessageTest {
             "taskErrorHtmlChanged",
             TaskErrorMessage.match("the server did not return a complete HTML page; nothing was saved")?.i18nKey,
         )
+        assertEquals(
+            "taskErrorUnverifiedSource",
+            TaskErrorMessage.match("download address changed; the existing partial file was kept because the new source could not be verified")?.i18nKey,
+        )
+    }
+
+    @Test
+    fun hlsReplacementErrorsMatchOnlyCompleteDiagnostics() {
+        for ((raw, key) in listOf(
+            "replacement URL did not return an HLS playlist or a recognizable file" to "taskErrorHlsReplacementInvalid",
+            "replacement HLS playlist exceeds 16 MiB" to "taskErrorHlsReplacementTooLarge",
+        )) {
+            assertEquals(key, TaskErrorMessage.match(" $raw\n")?.i18nKey)
+            assertNull(TaskErrorMessage.match("$raw (extra detail)"))
+        }
     }
 
     @Test

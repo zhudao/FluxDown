@@ -165,6 +165,7 @@ pub struct AccountSyncData {
     /// 远程任务 → 本机 daemon 任务。设备身份跨登出不变、FluxCloud 登出也不终止任务，所以重新登录同一账号后
     /// 本机仍是这些任务的执行端：恢复绑定才能接着上报进度、执行对端的暂停 / 取消，而不是凭 URL 猜。
     pub remote_bindings: BTreeMap<String, String>,
+    pub remote_pending_creates: BTreeSet<String>,
     /// 取回到本机的离线文件（本机任务 → 云端任务文件）；与 `remote_bindings` 同理随账号暂存。
     pub offline_bindings: BTreeMap<String, OfflineBinding>,
     pub collections: SyncCollectionData,
@@ -180,11 +181,12 @@ pub struct OfflineBinding {
     pub task_id: String,
     /// 任务内文件序号。
     pub file_idx: u32,
-    /// 视频 + 音频分轨任务：本机任务同时承载的音频文件序号（`file_idx` 为视频）。两个文件共用
-    /// 这一个本机任务，续签时一并换发两个地址；旧状态文件没有该字段，按普通单文件处理。
+    /// 视频 + 音频分轨任务：本机任务同时承载的音频文件序号（`file_idx` 为视频）。
     pub audio_file_idx: Option<u32>,
     /// 最近一次签发所用的交付域名；换发时若是交付侧故障则排除它。
     pub domain_id: Option<String>,
+    /// 音轨上一次签发所用的交付域名，独立于视频轨。
+    pub audio_domain_id: Option<String>,
 }
 
 /// 暂存账号数上限；超出时丢弃最先的账号，避免状态文件无限增长。
@@ -243,6 +245,8 @@ pub struct AgentState {
     pub remote_tasks: Vec<RemoteTaskDto>,
     /// 已接单的远程任务 → 本机 daemon 任务；持久化以防重启后重复建任务，并恢复进度绑定。
     pub remote_bindings: BTreeMap<String, String>,
+    /// Unconfirmed daemon creates, independent of the current cloud task projection.
+    pub remote_pending_creates: BTreeSet<String>,
     /// 取回到本机的离线文件：本机 daemon 任务 id → 云端任务文件（当前账号）。
     pub offline_bindings: BTreeMap<String, OfflineBinding>,
     pub link_migration_revision: Option<u64>,
@@ -354,6 +358,7 @@ impl AgentState {
             entries: std::mem::take(&mut self.sync_entries),
             pulled: self.sync_pulled,
             remote_bindings: std::mem::take(&mut self.remote_bindings),
+            remote_pending_creates: std::mem::take(&mut self.remote_pending_creates),
             offline_bindings: std::mem::take(&mut self.offline_bindings),
             collections: std::mem::take(&mut self.sync_collections),
         };
@@ -377,6 +382,7 @@ impl AgentState {
                 entries: current.entries,
                 pulled: false,
                 remote_bindings: BTreeMap::new(),
+                remote_pending_creates: BTreeSet::new(),
                 offline_bindings: BTreeMap::new(),
                 collections: SyncCollectionData::default(),
             }),
@@ -387,6 +393,7 @@ impl AgentState {
         self.sync_entries = next.entries;
         self.sync_pulled = next.pulled;
         self.remote_bindings = next.remote_bindings;
+        self.remote_pending_creates = next.remote_pending_creates;
         self.offline_bindings = next.offline_bindings;
         self.sync_collections = next.collections;
         self.sync_runtime = SyncRuntime::default();
@@ -755,6 +762,11 @@ impl StateStore {
             }
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn hold_state_write(&self) -> tokio::sync::MutexGuard<'_, u64> {
+        self.written.lock().await
     }
 
     async fn write_snapshot(&self, generation: u64, bytes: &[u8]) -> Result<(), StateError> {

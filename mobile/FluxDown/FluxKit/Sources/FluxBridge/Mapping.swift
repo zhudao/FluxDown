@@ -72,12 +72,14 @@ extension TaskDto {
             downloadedBytes: downloadedBytes,
             totalBytes: totalBytes,
             errorMessage: errorMessage,
+            offlineFailureRevision: offlineFailureRevision,
             createdAt: createdAt,
             completedAt: completedAt,
             queueId: queueId,
             groupId: groupId,
             rssSourceId: rssSourceId,
             fileMissing: fileMissing,
+            isDirectory: isDirectory,
             autoRoute: autoRoute,
             sourceBytes: SourceBytes(cdn: sourceCdn, proxy: sourceProxy, nic: sourceNic),
             uploadedBytes: uploadedBytes,
@@ -88,7 +90,9 @@ extension TaskDto {
             btFirstLastPiecesFirst: btFirstLastPiecesFirst,
             btDownloadLimitBps: btDownloadLimitBps,
             seedUploadLimitBps: seedUploadLimitBps,
-            btSuperSeeding: btSuperSeeding
+            btSuperSeeding: btSuperSeeding,
+            duplicateDownload: duplicateDownload,
+            requestMethod: requestMethod
         )
     }
 }
@@ -428,7 +432,10 @@ extension CreateTaskRequest {
             httpPassword: httpPassword,
             saveSiteAuth: saveSiteAuth,
             unattended: false,
-            offeredSaveDir: offeredSaveDir
+            offeredSaveDir: offeredSaveDir,
+            freshDownload: freshDownload,
+            hlsHint: hlsHint,
+            nameIsHint: nameIsHint
         )
     }
 }

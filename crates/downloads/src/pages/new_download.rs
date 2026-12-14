@@ -6,14 +6,17 @@
 
 mod advanced;
 mod category;
+mod draft_feedback;
 mod duplicate;
 mod file_card;
 mod hints;
+mod names;
 mod preview;
 mod probe;
 mod url_rule;
 mod window_fit;
 
+use draft_feedback::DraftPreflight;
 use duplicate::DuplicateHint;
 use fluxdown_ui_components::toast;
 use hints::HintAutofill;
@@ -22,6 +25,7 @@ use probe::{LinkProbe, RenameEdit};
 use std::{
     cell::Cell,
     collections::{BTreeMap, HashMap, HashSet},
+    ops::Range,
     rc::Rc,
     sync::Arc,
     time::Duration,
@@ -40,12 +44,14 @@ use crate::{
         devices::{DeviceEntry, DeviceKind, DispatchTarget, other_devices, resolve_target},
         dispatch::{RemoteDirCheck, check_remote_save_dir},
         new_download::{
-            BuiltRequests, DEFAULT_HASH_ALGORITHM, DraftOptions, MAX_THREADS, OfflineDraft,
-            ProxyChoice, SubfolderError, ThreadChoice, UA_PRESET_CUSTOM, UA_PRESET_DEFAULT,
-            UrlEntry, append_entries, build_offline_items, build_requests, capture_entry,
-            captured_referrer, check_subfolder, checksum_spec, compose_request, custom_segments,
-            detect_ua_preset, manual_proxy_url, parse_entries, parse_manual_input,
-            retain_literal_urls, suggested_subfolder, ua_preset_value,
+            BuiltRequests, CaptureNameChoice, DEFAULT_HASH_ALGORITHM, DraftOptions, MAX_THREADS,
+            OfflineDraft, ProxyChoice, SubfolderError, ThreadChoice, UA_PRESET_CUSTOM,
+            UA_PRESET_DEFAULT, UrlEntry, append_entries, append_entries_tracking_prefills,
+            build_offline_items, build_remote_items, build_requests, capture_entry,
+            capture_task_request, captured_referrer, check_subfolder, checksum_spec,
+            custom_segments, detect_ua_preset, is_http_link, manual_proxy_url, parse_entries,
+            parse_manual_input, remove_resolved_capture_lines, retain_literal_urls,
+            suggested_subfolder, ua_preset_value,
         },
         save_dir_category::{
             CategoryMode, NewDownloadCategory, category_mode_preference, category_options,
@@ -59,8 +65,7 @@ use crate::{
     },
     strings::NewDownloadStrings,
     submission::{
-        CapturedTask, NewDownloadSubmission, OfflineItem, RemoteItem, RemoteSubmission,
-        TorrentFileOptions,
+        CapturedTask, NewDownloadSubmission, OfflineItem, RemoteSubmission, TorrentFileOptions,
     },
 };
 use fluxdown_protocol::{
@@ -82,7 +87,9 @@ use gpui_component::{
     Disableable as _, Icon, Sizable as _, Size, ThemeStyled as _, WindowExt as _,
     button::{Button, ButtonVariants as _, DropdownButton},
     h_flex,
-    input::{Input, InputEvent, InputState, Textarea, TextareaState},
+    input::{
+        Input, InputEditsEvent, InputEvent, InputState, Rope, RopeExt as _, Textarea, TextareaState,
+    },
     menu::{DropdownMenu as _, PopupMenu, PopupMenuItem},
     scroll::ScrollableElement as _,
     switch::Switch,
@@ -101,6 +108,17 @@ const SAVE_DIR_MENU_MAX_HEIGHT: f32 = 320.;
 pub struct NewDownloadQueue {
     pub id: String,
     pub name: String,
+    pub default_user_agent: String,
+}
+
+impl From<&QueueDto> for NewDownloadQueue {
+    fn from(queue: &QueueDto) -> Self {
+        Self {
+            id: queue.queue_id.clone(),
+            name: queue.name.clone(),
+            default_user_agent: queue.default_user_agent.clone(),
+        }
+    }
 }
 
 /// 表单打开时的环境快照：默认值与下拉候选，由宿主从 daemon 快照 / 偏好投影。
@@ -118,6 +136,8 @@ pub struct NewDownloadContext {
     pub segments: i32,
     /// 队列清单（快照顺序）。
     pub queues: Vec<NewDownloadQueue>,
+    /// User-Agent used by the daemon's link probe, which does not select a queue.
+    pub global_user_agent: String,
     /// 全局手动代理 URL；空 = 未配置（对应下拉项置灰）。
     pub manual_proxy_url: String,
     /// 预填链接（拖放）。
@@ -259,13 +279,8 @@ pub(crate) fn build_new_download_context(
         category_save_dir_history,
         queue_id: queue_id.to_owned(),
         segments,
-        queues: queues
-            .iter()
-            .map(|queue| NewDownloadQueue {
-                id: queue.queue_id.clone(),
-                name: queue.name.clone(),
-            })
-            .collect(),
+        queues: queues.iter().map(NewDownloadQueue::from).collect(),
+        global_user_agent: config.get("global_user_agent").cloned().unwrap_or_default(),
         manual_proxy_url: manual_proxy_url(config),
         category_route: fluxdown_protocol::CategoryRouteDto::from_categories(&categories),
         category_options: category_options.clone(),
@@ -355,6 +370,20 @@ struct AuthAutofill {
     dirty: bool,
     /// 当前回填目标链接（单条 http(s) 且不沿用浏览器认证时才有）。
     target: Option<String>,
+    /// Matches the current target even after the user changes the autofilled fields.
+    /// None means the request context is still unknown.
+    has_saved_credential: Option<bool>,
+}
+
+enum CaptureLookup {
+    ByUrl,
+    // Preview already chose an exact capture, or explicitly had none.
+    Preview(Option<String>),
+}
+
+struct SubfolderDestination {
+    path: String,
+    category_mode: CategoryMode,
 }
 
 /// 独立窗口承载的「新建下载」表单。
@@ -367,7 +396,7 @@ pub struct NewDownloadView {
     strings: NewDownloadStrings,
     translator: Entity<Translator>,
     preview_gate: crate::model::preview::PreviewGate,
-    preview_request: Option<(fluxdown_protocol::CreateTaskRequest, Option<String>)>,
+    preview_request: Option<preview::PendingPreview>,
     manifest: Option<Entity<crate::pages::manifest::ManifestView>>,
     context: NewDownloadContext,
     port: Arc<dyn DownloadsPort>,
@@ -377,8 +406,12 @@ pub struct NewDownloadView {
     ranges: UrlRangeExpansion,
     /// 可能被误识别成模板的外部链接（捕获、TXT 或拖入），只按字面提交。
     literal_urls: HashSet<String>,
+    /// Byte ranges of untouched capture-generated URLs and their optional `out=` lines.
+    capture_name_prefills: Vec<Range<usize>>,
     /// 尚未确认 / 忽略的外部捕获；按 URL 与链接行对应。
     captures: Vec<PendingCaptureDto>,
+    /// Rows discarded after a manifest submission; the host still releases their transactions.
+    discarded_captures: Vec<PendingCaptureDto>,
     save_dir: Entity<InputState>,
     use_subfolder: bool,
     checking_subfolder: bool,
@@ -386,6 +419,7 @@ pub struct NewDownloadView {
     custom_threads: Entity<InputState>,
     rename: Entity<InputState>,
     rename_edit: RenameEdit,
+    capture_names: HashMap<String, SharedString>,
     advanced_open: bool,
     http_user: Entity<InputState>,
     http_password: Entity<InputState>,
@@ -395,6 +429,7 @@ pub struct NewDownloadView {
     /// 链接预探测（#402）：文件名 / 大小提示，并把探测名预填进「文件名」输入框供编辑。
     probe: LinkProbe,
     duplicate_hint: DuplicateHint,
+    preflight: DraftPreflight,
     proxy_choice: ProxyChoice,
     custom_proxy: Entity<InputState>,
     ignore_tls_errors: bool,
@@ -411,8 +446,11 @@ pub struct NewDownloadView {
     headers: Vec<HeaderRow>,
     header_seq: usize,
     picking: bool,
-    /// 「下载到」当前目标；非本机时必然存在于 `context.targets`（设备消失即回退本机）。
+    /// 「下载到」当前目标。规则推断的设备暂不可用时保留其目标，等待用户选择。
     target: DispatchTarget,
+    inferred_capture_target: Option<(DispatchTarget, DispatchTarget)>,
+    target_edited: bool,
+    capture_groups_remaining: usize,
     /// 下载方式选了云端离线下载（此时 `target` 保留设备选择，切回直接下载时沿用）。
     offline: bool,
     on_offline_submit: Option<NewDownloadOfflineSubmit>,
@@ -513,6 +551,7 @@ impl NewDownloadView {
             threads: ThreadChoice::from_segments(context.segments),
             rename,
             rename_edit: RenameEdit::Automatic(SharedString::default()),
+            capture_names: HashMap::new(),
             http_user: Self::input(strings.http_auth_user.clone(), window, cx),
             referrer: Self::input(strings.referrer_placeholder.clone(), window, cx),
             referrer_filled: None,
@@ -522,6 +561,7 @@ impl NewDownloadView {
             checksum: Self::input(strings.checksum_placeholder.clone(), window, cx),
             probe: LinkProbe::new(),
             duplicate_hint: DuplicateHint::new(duplicate_scope),
+            preflight: DraftPreflight::default(),
             strings,
             translator: translator.clone(),
             preview_gate: crate::model::preview::PreviewGate::default(),
@@ -534,7 +574,9 @@ impl NewDownloadView {
             entries: Vec::new(),
             ranges: UrlRangeExpansion::default(),
             literal_urls,
+            capture_name_prefills: Vec::new(),
             captures: Vec::new(),
+            discarded_captures: Vec::new(),
             save_dir,
             use_subfolder: false,
             checking_subfolder: false,
@@ -553,6 +595,9 @@ impl NewDownloadView {
             header_seq: 0,
             picking: false,
             target,
+            inferred_capture_target: None,
+            target_edited: false,
+            capture_groups_remaining: 0,
             offline: false,
             on_offline_submit: None,
             remote_save_dir,
@@ -631,12 +676,21 @@ impl NewDownloadView {
         cx.subscribe_in(
             &self.urls,
             window,
-            |this, _, event: &InputEvent, window, cx| match event {
-                InputEvent::Change => this.refresh_entries(window, cx),
-                InputEvent::PressEnter {
+            |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter {
                     secondary: true, ..
-                } => this.submit(false, None, window, cx),
-                _ => {}
+                } = event
+                {
+                    this.submit(false, None, window, cx);
+                }
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &self.urls,
+            window,
+            |this, _, event: &InputEditsEvent, window, cx| {
+                this.urls_edited(event, window, cx);
             },
         )
         .detach();
@@ -660,12 +714,33 @@ impl NewDownloadView {
             .detach();
         }
         cx.subscribe_in(
+            &self.referrer,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::Change = event {
+                    this.sync_category(window, cx);
+                }
+            },
+        )
+        .detach();
+        cx.subscribe_in(
+            &self.cookie,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if let InputEvent::Change = event {
+                    this.sync_category(window, cx);
+                }
+            },
+        )
+        .detach();
+        cx.subscribe_in(
             &self.save_dir,
             window,
-            |this, _, event: &InputEvent, _, cx| {
+            |this, _, event: &InputEvent, window, cx| {
                 if let InputEvent::Change = event {
                     this.category_dir_manually_edited = true;
                     this.use_subfolder = false;
+                    this.sync_preflight(window, cx);
                     cx.notify();
                 }
             },
@@ -683,29 +758,35 @@ impl NewDownloadView {
             },
         )
         .detach();
-        cx.subscribe(&self.user_agent, |this, input, event: &InputEvent, cx| {
-            if let InputEvent::Change = event {
-                let value = input.read(cx).value();
-                let detected = this
-                    .context
-                    .user_agent_presets
-                    .iter()
-                    .position(|preset| preset.value == value.as_ref())
-                    .map_or_else(
-                        || detect_ua_preset(&value).to_owned(),
-                        |index| format!("saved:{index}"),
-                    );
-                this.ua_preset = detected;
-                cx.notify();
-            }
-        })
+        cx.subscribe_in(
+            &self.user_agent,
+            window,
+            |this, input, event: &InputEvent, window, cx| {
+                if let InputEvent::Change = event {
+                    let value = input.read(cx).value();
+                    let detected = this
+                        .context
+                        .user_agent_presets
+                        .iter()
+                        .position(|preset| preset.value == value.as_ref())
+                        .map_or_else(
+                            || detect_ua_preset(&value).to_owned(),
+                            |index| format!("saved:{index}"),
+                        );
+                    this.ua_preset = detected;
+                    this.sync_category(window, cx);
+                    cx.notify();
+                }
+            },
+        )
         .detach();
         // `set_value`（自动回填）不发 Change：这里只会收到用户手动编辑。
         for input in [&self.http_user, &self.http_password] {
-            cx.subscribe(input, |this, _, event: &InputEvent, _| {
+            cx.subscribe_in(input, window, |this, _, event: &InputEvent, window, cx| {
                 if let InputEvent::Change = event {
                     this.auth_autofill.dirty = true;
                     this.auth_autofill.filled = false;
+                    this.sync_category(window, cx);
                 }
             })
             .detach();
@@ -749,12 +830,104 @@ impl NewDownloadView {
         self.refresh_remote_placeholder(window, cx);
     }
 
+    fn urls_edited(
+        &mut self,
+        event: &InputEditsEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((_, text)) = event.edits().last() else {
+            return;
+        };
+        for (edit, snapshot) in event.edits() {
+            if self.capture_name_prefills.is_empty() {
+                break;
+            }
+            self.capture_name_prefills.retain_mut(|range| {
+                if range.end > edit.start_byte {
+                    if range.start < edit.old_end_byte {
+                        // An edit to the URL or its generated name makes the entry user-authored.
+                        return false;
+                    }
+                    let start = edit.new_end_byte + (range.start - edit.old_end_byte);
+                    *range = start..start + range.len();
+                }
+                Self::capture_prefill_spans_rows(snapshot, range)
+            });
+        }
+        self.refresh_entries_from(text, window, cx);
+    }
+
+    fn capture_prefill_spans_rows(text: &Rope, range: &Range<usize>) -> bool {
+        if range.end > text.len()
+            || (range.start != 0 && text.chars_at(range.start).reversed().next() != Some('\n'))
+        {
+            return false;
+        }
+        let mut after = text.chars_at(range.end);
+        match after.next() {
+            None | Some('\n') => true,
+            Some('\r') => after.next() == Some('\n'),
+            _ => false,
+        }
+    }
+
     fn refresh_entries(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let value = self.urls.read(cx).value();
+        let text = self.urls.read(cx).text().clone();
+        self.capture_name_prefills
+            .retain(|range| Self::capture_prefill_spans_rows(&text, range));
+        self.refresh_entries_from(&text, window, cx);
+    }
+
+    fn refresh_entries_from(&mut self, text: &Rope, window: &mut Window, cx: &mut Context<Self>) {
+        let value = text.to_string();
         retain_literal_urls(&value, &mut self.literal_urls);
-        let parsed = parse_manual_input(&value, &self.literal_urls);
+        let mut prefilled_rows = self
+            .capture_name_prefills
+            .iter()
+            .map(|range| {
+                (
+                    text.offset_to_point(range.start).row,
+                    text.offset_to_point(range.end).row,
+                )
+            })
+            .peekable();
+        let parsed = parse_manual_input(&value, &self.literal_urls, |row| {
+            while prefilled_rows.next_if(|&(_, end)| end < row).is_some() {}
+            prefilled_rows
+                .peek()
+                .is_some_and(|&(start, _)| start <= row)
+        });
         self.entries = parsed.entries;
+        // Duplicate captures share one editor entry. Use the first pending
+        // transaction's name, even if the original entry had no generated out=.
+        // Without a pending capture the original name remains an ordinary task hint.
+        if !self.capture_name_prefills.is_empty() && !self.captures.is_empty() {
+            let mut names = HashMap::with_capacity(self.captures.len());
+            for capture in &self.captures {
+                names
+                    .entry(capture.url.as_str())
+                    .or_insert_with(|| capture.file_name.trim());
+            }
+            for entry in &mut self.entries {
+                if entry.file_name_prefilled
+                    && let Some(&name) = names.get(entry.url.as_str())
+                    && entry.file_name != name
+                {
+                    name.clone_into(&mut entry.file_name);
+                }
+            }
+        }
         self.ranges = parsed.ranges;
+        if let Some(previous) = restore_removed_capture_target(
+            &mut self.inferred_capture_target,
+            &self.captures,
+            &self.entries,
+            &self.ranges,
+        ) {
+            self.target = previous;
+            self.refresh_remote_placeholder(window, cx);
+        }
         self.sync_site_auth(window, cx);
         self.sync_referrer(&parsed.hints.referrer, window, cx);
         self.sync_hints(parsed.hints, window, cx);
@@ -776,6 +949,7 @@ impl NewDownloadView {
                 !self
                     .captures
                     .iter()
+                    .chain(&self.discarded_captures)
                     .any(|known| known.transaction_id == capture.transaction_id)
             })
             .collect::<Vec<_>>();
@@ -784,20 +958,45 @@ impl NewDownloadView {
         }
         let current = self.urls.read(cx).value().to_string();
         if current.trim().is_empty()
-            && let Some(save_dir) = fresh
+            && !self.target_edited
+            && let Some(first) = fresh.first()
+            && let Some(raw_target) = first.suggested_target.as_deref()
+            && fresh
                 .iter()
-                .map(|capture| capture.save_dir.trim())
-                .find(|save_dir| !save_dir.is_empty())
+                .all(|capture| capture.suggested_target.as_deref() == Some(raw_target))
+            && let Some(target) = DispatchTarget::from_pref(raw_target)
         {
-            let save_dir = save_dir.to_owned();
-            // 捕获方带来的系统目录（初始目录 / 分类目录）视为表单写入值：之后仍可跟随文件名
-            // 变化、提交照常路由；其他目录按用户选择处理。
-            if self
-                .context
-                .category_route
-                .as_ref()
-                .is_some_and(|route| route.follows(&save_dir, &self.context.save_dir))
-            {
+            let previous = self
+                .inferred_capture_target
+                .take()
+                .map_or_else(|| self.target.clone(), |(_, previous)| previous);
+            self.target = resolve_target(target.clone(), &self.context.targets)
+                .unwrap_or_else(|| target.clone());
+            self.inferred_capture_target = Some((target, previous));
+            self.refresh_remote_placeholder(window, cx);
+        }
+        if current.trim().is_empty()
+            && !self.target_edited
+            && fresh.iter().any(|capture| {
+                capture.save_dir_explicit
+                    || capture.routing_error.as_deref() == Some("captureRoutingContextRequired")
+            })
+        {
+            self.target = DispatchTarget::Local;
+            self.refresh_remote_placeholder(window, cx);
+        }
+        if current.trim().is_empty()
+            && !self.category_dir_manually_edited
+            && let Some(capture) = fresh.iter().find(|capture| {
+                !capture.save_dir.trim().is_empty()
+                    && (capture.save_dir_explicit || self.category_mode == CategoryMode::Auto)
+            })
+        {
+            let save_dir = capture.save_dir.trim().to_owned();
+            if capture.save_dir_explicit {
+                self.category_dir_manually_edited = true;
+                self.category_written_dir = None;
+            } else {
                 self.category_written_dir = Some(save_dir.clone());
             }
             self.save_dir
@@ -810,12 +1009,13 @@ impl NewDownloadView {
                 .filter(|capture| capture.url.contains('['))
                 .map(|capture| capture.url.clone()),
         );
-        let text = append_entries(
+        let text = append_entries_tracking_prefills(
             &current,
             fresh
                 .iter()
                 .map(|capture| capture_entry(&capture.url, &capture.file_name)),
             &mut self.literal_urls,
+            Some(&mut self.capture_name_prefills),
         );
         self.urls
             .update(cx, |input, cx| input.set_value(text, window, cx));
@@ -842,27 +1042,87 @@ impl NewDownloadView {
         self.refresh_entries(window, cx);
     }
 
-    /// 只保留 agent 仍在等待确认的捕获（其余已在别处处理 / agent 重启丢失）；对应链接行
-    /// 保留为普通链接。
-    pub fn retain_captures(
+    /// 同步当前表单；同 URL 的新事务接续该行，其余新事务按原规则追加。
+    pub fn reconcile_captures(
+        &mut self,
+        pending: &[PendingCaptureDto],
+        mut fresh: Vec<PendingCaptureDto>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let replacements = fresh
+            .extract_if(.., |capture| {
+                self.captures.iter().any(|known| known.url == capture.url)
+                    && !self
+                        .captures
+                        .iter()
+                        .chain(&self.discarded_captures)
+                        .any(|known| known.transaction_id == capture.transaction_id)
+            })
+            .collect::<Vec<_>>();
+        self.captures.extend(replacements);
+        self.retain_captures(pending, window, cx);
+        if !fresh.is_empty() {
+            self.add_captures(fresh, window, cx);
+        }
+    }
+
+    /// 同步表单内捕获的状态；已消失的捕获不再当普通链接提交（否则可能丢失原请求上下文或重复投递）。
+    fn retain_captures(
         &mut self,
         pending: &[PendingCaptureDto],
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let before = self.captures.len();
-        self.captures.retain(|capture| {
+        let mut changed = false;
+        let mut removed = HashSet::new();
+        self.captures.retain_mut(|capture| {
+            let Some(update) = pending
+                .iter()
+                .find(|pending| pending.transaction_id == capture.transaction_id)
+            else {
+                changed = true;
+                removed.insert(std::mem::take(&mut capture.url));
+                return false;
+            };
+            if *update != *capture {
+                capture.clone_from(update);
+                changed = true;
+            }
+            true
+        });
+        self.discarded_captures.retain(|capture| {
             pending
                 .iter()
-                .any(|pending| pending.transaction_id == capture.transaction_id)
+                .any(|row| row.transaction_id == capture.transaction_id)
         });
-        if self.captures.len() != before {
+        self.capture_names
+            .retain(|id, _| pending.iter().any(|capture| &capture.transaction_id == id));
+        if !removed.is_empty() {
+            // Another pending capture with the same URL still owns this row.
+            removed.retain(|url| !self.captures.iter().any(|capture| &capture.url == url));
+            let current = self.urls.read(cx).value();
+            if let Some(text) =
+                remove_resolved_capture_lines(&current, &removed, &mut self.capture_name_prefills)
+            {
+                self.urls
+                    .update(cx, |input, cx| input.set_value(text, window, cx));
+            }
+        }
+        if changed {
             self.refresh_entries(window, cx);
         }
     }
 
     fn capture_for(&self, url: &str) -> Option<&PendingCaptureDto> {
         self.captures.iter().find(|capture| capture.url == url)
+    }
+
+    fn single_capture(&self) -> Option<&PendingCaptureDto> {
+        let [entry] = self.entries.as_slice() else {
+            return None;
+        };
+        self.capture_for(&entry.url)
     }
 
     /// 「来源页」框只有这一份回填记录：aria2c 命令带 `--referer` / `Referer` 头时用命令的值，
@@ -909,26 +1169,33 @@ impl NewDownloadView {
     }
 
     /// 站点凭据回填目标：单条 http(s) 链接，且不沿用浏览器认证。
-    fn site_auth_target(&self) -> Option<String> {
+    fn site_auth_target(&self) -> Option<&str> {
+        if self.inferred_capture_target.is_some()
+            || (self.target != DispatchTarget::Local
+                && self.entries.iter().any(|entry| {
+                    self.capture_for(&entry.url).is_some_and(|capture| {
+                        capture.suggested_target.is_some() || capture.routing_error.is_some()
+                    })
+                }))
+        {
+            return None;
+        }
         let [entry] = self.entries.as_slice() else {
             return None;
         };
-        let lower = entry.url.to_ascii_lowercase();
-        let http = lower.starts_with("http://") || lower.starts_with("https://");
-        (http && !self.uses_browser_auth()).then(|| entry.url.clone())
+        (is_http_link(&entry.url) && !self.uses_browser_auth()).then_some(entry.url.as_str())
     }
 
     /// 链接变化后按站点键查已保存凭据并回填 / 更新 / 清空认证两框（用户手动编辑过则不动）。
     /// 查询去抖；结果回来时目标已变则丢弃。
     fn sync_site_auth(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.auth_autofill.dirty {
-            return;
-        }
         let target = self.site_auth_target();
-        if target == self.auth_autofill.target {
+        if target == self.auth_autofill.target.as_deref() {
             return;
         }
+        let target = target.map(str::to_owned);
         self.auth_autofill.target.clone_from(&target);
+        self.auth_autofill.has_saved_credential = None;
         let Some(url) = target else {
             self.clear_autofilled_auth(window, cx);
             return;
@@ -951,30 +1218,32 @@ impl NewDownloadView {
                 .await
             {
                 Ok(DownloadsResult::Value(value)) => {
-                    serde_json::from_value::<Option<SiteAuthCredentialDto>>(value)
-                        .ok()
-                        .flatten()
+                    serde_json::from_value::<Option<SiteAuthCredentialDto>>(value).ok()
                 }
                 _ => None,
             };
 
             let Ok(()) = this.update_in(cx, |this, window, cx| {
-                if this.auth_autofill.dirty
-                    || this.auth_autofill.target.as_deref() != Some(url.as_str())
-                {
+                if this.auth_autofill.target.as_deref() != Some(url.as_str()) {
                     return;
                 }
-                match credential {
-                    Some(credential) => {
-                        this.http_user
-                            .update(cx, |input, cx| input.set_value(credential.user, window, cx));
-                        this.http_password
-                            .update(cx, |input, cx| input.set_value(credential.pass, window, cx));
-                        this.auth_autofill.filled = true;
-                        cx.notify();
+                this.auth_autofill.has_saved_credential = credential.as_ref().map(Option::is_some);
+                if !this.auth_autofill.dirty {
+                    match credential.flatten() {
+                        Some(credential) => {
+                            this.http_user.update(cx, |input, cx| {
+                                input.set_value(credential.user, window, cx)
+                            });
+                            this.http_password.update(cx, |input, cx| {
+                                input.set_value(credential.pass, window, cx)
+                            });
+                            this.auth_autofill.filled = true;
+                        }
+                        None => this.clear_autofilled_auth(window, cx),
                     }
-                    None => this.clear_autofilled_auth(window, cx),
                 }
+                this.sync_category(window, cx);
+                cx.notify();
             }) else {
                 // 表单或窗口已释放，不再回写异步结果。
                 return;
@@ -997,6 +1266,7 @@ impl NewDownloadView {
     /// 取走仍未确认的外部捕获（宿主在视图释放时忽略它们，agent 不留悬挂事务）。已随下发或
     /// 云端离线下载处理的捕获已从表单摘出，不在其中。
     pub fn take_captures(&mut self) -> Vec<PendingCaptureDto> {
+        self.captures.append(&mut self.discarded_captures);
         std::mem::take(&mut self.captures)
     }
 
@@ -1028,7 +1298,7 @@ impl NewDownloadView {
 
     /// 不在本机建任务：下发到其他设备，或交给云端离线下载。
     fn is_remote(&self) -> bool {
-        self.offline || self.target_entry().is_some()
+        self.offline || self.target != DispatchTarget::Local
     }
 
     /// 离线下载时云端接不了的链接数（ftp、ed2k、thunder 等）。
@@ -1051,15 +1321,111 @@ impl NewDownloadView {
             || self.manifest.is_some()
             || self.entries.is_empty()
             || self.ranges.limit_exceeded
+            || self.capture_target_block().is_some()
         {
             return false;
         }
         if self.offline {
             return self.offline_available() && self.offline_unsupported_count() == 0;
         }
-        match self.target_entry() {
-            Some(entry) => self.remote_dir_check(entry, cx) != RemoteDirCheck::Invalid,
-            None => !self.save_dir.read(cx).value().trim().is_empty(),
+        if !self.routed_advanced_options(cx).is_empty() {
+            return false;
+        }
+        if self.target == DispatchTarget::Local {
+            !self.save_dir.read(cx).value().trim().is_empty()
+        } else {
+            self.target_entry()
+                .is_some_and(|entry| self.remote_dir_check(entry, cx) != RemoteDirCheck::Invalid)
+        }
+    }
+
+    fn has_routed_capture(&self) -> bool {
+        self.entries.iter().any(|entry| {
+            self.capture_for(&entry.url).is_some_and(|capture| {
+                capture.suggested_target.is_some() || capture.routing_error.is_some()
+            })
+        })
+    }
+
+    fn capture_target_block(&self) -> Option<&'static str> {
+        if let Some(error) =
+            capture_delegation_block(self.offline, &self.target, &self.entries, &self.captures)
+        {
+            return Some(error);
+        }
+        // Cloud Offline is explicitly selected and does not use the inferred device target.
+        if self.offline {
+            return None;
+        }
+        if self.target != DispatchTarget::Local
+            && self.target_entry().is_none()
+            && self.has_routed_capture()
+        {
+            return Some("captureRoutingTargetUnavailable");
+        }
+        if let Some((inferred, _)) = &self.inferred_capture_target {
+            let raw = inferred.to_pref();
+            if self.entries.iter().any(|entry| {
+                self.capture_for(&entry.url)
+                    .and_then(|capture| capture.suggested_target.as_deref())
+                    != Some(raw.as_str())
+            }) {
+                return Some("captureRoutingMixedDraft");
+            }
+        }
+        None
+    }
+
+    fn routed_advanced_options(&self, cx: &App) -> Vec<&str> {
+        if self.offline || self.target == DispatchTarget::Local || !self.has_routed_capture() {
+            return Vec::new();
+        }
+        let strings = &self.strings;
+        [
+            (
+                strings.cookie.as_ref(),
+                !self.cookie.read(cx).value().trim().is_empty(),
+            ),
+            (
+                strings.referrer.as_ref(),
+                !self.referrer.read(cx).value().trim().is_empty(),
+            ),
+            (
+                strings.user_agent.as_ref(),
+                !self.user_agent.read(cx).value().trim().is_empty(),
+            ),
+            (
+                strings.http_auth.as_ref(),
+                !self.http_user.read(cx).value().is_empty()
+                    || !self.http_password.read(cx).value().is_empty(),
+            ),
+            (strings.http_auth_save.as_ref(), self.save_site_auth),
+            (
+                strings.headers.as_ref(),
+                self.headers
+                    .iter()
+                    .any(|row| !row.key.read(cx).value().trim().is_empty()),
+            ),
+            (
+                strings.proxy.as_ref(),
+                self.proxy_choice != ProxyChoice::FollowGlobal,
+            ),
+            (
+                strings.checksum.as_ref(),
+                !self.checksum.read(cx).value().trim().is_empty()
+                    || self.entries.iter().any(|entry| !entry.checksum.is_empty()),
+            ),
+            (strings.ignore_tls.as_ref(), self.ignore_tls_errors),
+        ]
+        .into_iter()
+        .filter_map(|(label, active)| active.then_some(label))
+        .collect()
+    }
+
+    pub fn set_capture_groups_remaining(&mut self, count: usize, cx: &mut Context<Self>) {
+        if count != self.capture_groups_remaining {
+            self.capture_groups_remaining = count;
+            cx.notify();
         }
     }
 
@@ -1090,9 +1456,12 @@ impl NewDownloadView {
         {
             return;
         }
+        self.target_edited = true;
+        self.inferred_capture_target = None;
         self.target = target;
         self.refresh_remote_placeholder(window, cx);
-        self.sync_duplicate_hint(window, cx);
+        self.sync_site_auth(window, cx);
+        self.sync_probe(window, cx);
         cx.notify();
     }
 
@@ -1129,10 +1498,20 @@ impl NewDownloadView {
         if self.context.targets == targets {
             return;
         }
+        let was_remote = self.is_remote();
         self.context.targets = targets;
-        if self.target != DispatchTarget::Local && self.target_entry().is_none() {
+        if let Some((inferred, _)) = &self.inferred_capture_target {
+            self.target = resolve_target(inferred.clone(), &self.context.targets)
+                .unwrap_or_else(|| inferred.clone());
+        } else if self.target != DispatchTarget::Local
+            && self.target_entry().is_none()
+            && !self.has_routed_capture()
+        {
             self.target = DispatchTarget::Local;
-            self.sync_duplicate_hint(window, cx);
+        }
+        if was_remote != self.is_remote() {
+            self.sync_site_auth(window, cx);
+            self.sync_probe(window, cx);
         }
         self.refresh_remote_placeholder(window, cx);
         cx.notify();
@@ -1155,6 +1534,7 @@ impl NewDownloadView {
             queue_id,
             segments,
             queues,
+            global_user_agent,
             category_route,
             category_options,
             user_agent_presets,
@@ -1232,8 +1612,63 @@ impl NewDownloadView {
             self.category_mode = CategoryMode::Auto;
         }
         self.context.manual_proxy_url = manual_proxy_url;
-        self.sync_category(window, cx);
+        if !self.update_probe_user_agent(&global_user_agent, window, cx) {
+            self.sync_category(window, cx);
+        }
         cx.notify();
+    }
+
+    /// An open form uses current queue defaults when deciding if a link probe
+    /// observed the same request as the one about to be submitted.
+    pub fn refresh_probe_settings(
+        &mut self,
+        snapshot: &AgentSnapshot,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let queues = &snapshot.daemon.queues;
+        let queues_changed = self.context.queues.len() != queues.len()
+            || self
+                .context
+                .queues
+                .iter()
+                .zip(queues)
+                .any(|(current, queue)| {
+                    current.id != queue.queue_id
+                        || current.name != queue.name
+                        || current.default_user_agent != queue.default_user_agent
+                });
+        if queues_changed {
+            self.context.queues = queues.iter().map(NewDownloadQueue::from).collect();
+        }
+        let user_agent = snapshot
+            .daemon
+            .config
+            .values
+            .get("global_user_agent")
+            .map_or("", String::as_str);
+        let user_agent_changed = self.update_probe_user_agent(user_agent, window, cx);
+        if queues_changed && !user_agent_changed {
+            self.sync_preflight(window, cx);
+        }
+        if user_agent_changed || queues_changed {
+            cx.notify();
+        }
+    }
+
+    fn update_probe_user_agent(
+        &mut self,
+        user_agent: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.context.global_user_agent == user_agent {
+            return false;
+        }
+        user_agent.clone_into(&mut self.context.global_user_agent);
+        self.probe.invalidate();
+        self.sync_probe(window, cx);
+        true
     }
 
     /// 把一次本机提交的保存目录记入历史（偏好关闭时不记）；目录是用户手动选的且表单当前
@@ -1336,7 +1771,7 @@ impl NewDownloadView {
             ignore_tls_errors: self.ignore_tls_errors,
             headers: self.header_map(cx),
             start_paused: later,
-            rename: self.rename_value(cx),
+            rename: self.manual_rename(cx),
             http_user: self.http_user.read(cx).value().trim().to_owned(),
             http_password: self.http_password.read(cx).value().to_string(),
             save_site_auth: self.save_site_auth,
@@ -1367,42 +1802,94 @@ impl NewDownloadView {
             return;
         }
         let options = self.draft_options(later, queue_override, cx);
-        let built = build_requests(&self.entries, &options);
-        if let [item] = built.items.as_slice() {
-            let request = built.request_for(item);
+        let mut built = build_requests(&self.entries, &options);
+        if options.rename.is_empty() && !self.capture_names.is_empty() {
+            for item in &mut built.items {
+                if let Some(capture) = self.capture_for(&item.request.url)
+                    && let Some(name) = self.capture_names.get(&capture.transaction_id)
+                {
+                    item.capture_name = Some(CaptureNameChoice {
+                        transaction_id: capture.transaction_id.clone(),
+                        name: name.clone(),
+                    });
+                }
+            }
+        }
+        let subfolder = self
+            .use_subfolder
+            .then(|| self.subfolder_target(cx))
+            .flatten()
+            .map(|path| SubfolderDestination {
+                path,
+                category_mode: self.category_mode.clone(),
+            });
+        if built.items.len() == 1 {
+            let item = &mut built.items[0];
+            item.request.name_hint = self
+                .ordinary_name_hint(
+                    &item.request.url,
+                    &item.request.file_name,
+                    &options.queue_id,
+                    cx,
+                )
+                .map(str::to_owned);
+            let capture = self.capture_for(&item.request.url);
+            let request = self.preview_task_request(&built, capture, cx);
             if crate::model::preview::previewable(&request) {
-                self.start_preview(request, window, cx);
+                self.start_preview(built, request, subfolder, window, cx);
                 return;
             }
         }
-        self.submit_requests(built, window, cx);
+        self.submit_requests(built, CaptureLookup::ByUrl, subfolder, window, cx);
+    }
+
+    fn preview_task_request(
+        &self,
+        built: &BuiltRequests,
+        capture: Option<&PendingCaptureDto>,
+        cx: &App,
+    ) -> fluxdown_protocol::CreateTaskRequest {
+        let item = &built.items[0];
+        let Some(capture) = capture else {
+            return built.request_for(item);
+        };
+        let mut request_item = item.request.clone();
+        if let Some(choice) = &item.capture_name {
+            request_item.file_name = choice.name.to_string();
+        }
+        capture_task_request(
+            &built.common,
+            request_item,
+            capture,
+            &self.context.save_dir,
+            self.context.category_route.as_ref(),
+            self.routes_by_category(cx),
+        )
+        .0
     }
 
     fn submit_requests(
         &mut self,
         built: BuiltRequests,
+        capture_lookup: CaptureLookup,
+        subfolder: Option<SubfolderDestination>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let target = self
-            .use_subfolder
-            .then(|| self.subfolder_target(cx))
-            .flatten()
-            .filter(|_| self.save_dir.read(cx).value().trim() == built.common.save_dir);
-        let Some(target) = target else {
-            self.dispatch_requests(built, None, window, cx);
+        let Some(subfolder) = subfolder else {
+            self.dispatch_requests(built, capture_lookup, None, window, cx);
             return;
         };
         self.checking_subfolder = true;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let path = std::path::PathBuf::from(&target);
+            let path = std::path::PathBuf::from(&subfolder.path);
             let result = cx
                 .background_executor()
                 .spawn(async move { check_subfolder(&path) })
                 .await;
             let Ok(()) = this.update_in(cx, |this, window, cx| {
-                this.finish_subfolder_check(built, target, result, window, cx);
+                this.finish_subfolder_check(built, capture_lookup, subfolder, result, window, cx);
             }) else {
                 // The window was closed during the filesystem check.
                 return;
@@ -1414,31 +1901,34 @@ impl NewDownloadView {
     fn finish_subfolder_check(
         &mut self,
         mut built: BuiltRequests,
-        target: String,
+        capture_lookup: CaptureLookup,
+        subfolder: SubfolderDestination,
         result: Result<(), SubfolderError>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.checking_subfolder = false;
         cx.notify();
-        let same_item =
-            self.entries
-                .first()
-                .zip(built.items.first())
-                .is_some_and(|(entry, item)| {
-                    let rename = self.rename_value(cx);
-                    let name = if rename.is_empty() {
-                        entry.file_name.as_str()
-                    } else {
-                        rename.as_str()
-                    };
-                    entry.url == item.url && item.file_name == name
-                });
+        let same_item = match (self.entries.as_slice(), built.items.as_slice()) {
+            ([entry], [item]) => {
+                let rename = self.rename_value(cx);
+                let (name, explicit) = entry.effective_name(&rename);
+                let (submitted_name, submitted_explicit) = item.capture_name.as_ref().map_or(
+                    (item.request.file_name.as_str(), item.file_name_explicit),
+                    |choice| (choice.name.as_str(), true),
+                );
+                entry.url == item.request.url
+                    && submitted_name == name
+                    && submitted_explicit == explicit
+            }
+            _ => false,
+        };
         if !self.can_submit(cx)
             || !same_item
             || !self.use_subfolder
-            || self.save_dir.read(cx).value().trim() != built.common.save_dir
-            || self.subfolder_target(cx).as_deref() != Some(&target)
+            || self.is_remote()
+            || !self.save_dir_untouched(cx)
+            || self.category_mode != subfolder.category_mode
         {
             let message = self
                 .translator
@@ -1462,30 +1952,78 @@ impl NewDownloadView {
             window.push_notification(toast::error(SharedString::from(message)), cx);
             return;
         }
-        let base = std::mem::replace(&mut built.common.save_dir, target);
-        self.dispatch_requests(built, Some(base), window, cx);
+        // Dispatch the exact destination the user chose and the filesystem checked.
+        // A background name probe can change the form's prediction in the meantime.
+        let base = std::mem::replace(&mut built.common.save_dir, subfolder.path);
+        self.dispatch_requests(built, capture_lookup, Some(base), window, cx);
     }
 
     fn dispatch_requests(
         &mut self,
         built: BuiltRequests,
+        capture_lookup: CaptureLookup,
         subfolder_base: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let CaptureLookup::Preview(Some(id)) = &capture_lookup
+            && !self
+                .captures
+                .iter()
+                .any(|capture| &capture.transaction_id == id)
+        {
+            return;
+        }
         let BuiltRequests { common, items } = built;
+        let follows_category = subfolder_base.is_none() && self.routes_by_category(cx);
         let mut tasks = Vec::with_capacity(items.len());
         let mut captures = Vec::new();
+        let single = items.len() == 1;
         for item in items {
+            let mut file_name_explicit = item.file_name_explicit;
+            let choice = item.capture_name;
+            let mut item = item.request;
+            // Preview and the subfolder check can outlive the settings used by the probe.
+            if item.name_hint.is_some()
+                && item.name_hint.as_deref()
+                    != self.ordinary_name_hint(&item.url, &item.file_name, &common.queue_id, cx)
+            {
+                item.name_hint = None;
+            }
             match self
                 .captures
                 .iter()
-                .position(|capture| capture.url == item.url)
-            {
-                Some(index) => captures.push(CapturedTask {
-                    transaction_id: self.captures.remove(index).transaction_id,
-                    request: compose_request(&common, item),
-                }),
+                .position(|capture| match &capture_lookup {
+                    CaptureLookup::ByUrl => capture.url == item.url,
+                    CaptureLookup::Preview(id) => id.as_ref() == Some(&capture.transaction_id),
+                }) {
+                Some(index) => {
+                    let capture = self.captures.remove(index);
+                    if let Some(choice) =
+                        choice.filter(|choice| choice.transaction_id == capture.transaction_id)
+                    {
+                        item.file_name = choice.name.to_string();
+                        file_name_explicit = true;
+                    }
+                    // The confirmed capture supplies its own browser filename hint.
+                    if single && !file_name_explicit {
+                        item.file_name.clear();
+                    }
+                    let (request, disable_intake_category_route) = capture_task_request(
+                        &common,
+                        item,
+                        &capture,
+                        &self.context.save_dir,
+                        self.context.category_route.as_ref(),
+                        follows_category,
+                    );
+                    captures.push(CapturedTask {
+                        transaction_id: capture.transaction_id,
+                        file_name_explicit,
+                        request,
+                        disable_intake_category_route,
+                    });
+                }
                 None => tasks.push(item),
             }
         }
@@ -1501,7 +2039,7 @@ impl NewDownloadView {
                     .context
                     .category_route
                     .clone()
-                    .filter(|_| subfolder_base.is_none() && self.routes_by_category(cx)),
+                    .filter(|_| follows_category),
                 subfolder_base,
                 last_category_mode: category_mode_preference(&self.category_mode),
                 offered_save_dir,
@@ -1638,25 +2176,33 @@ impl NewDownloadView {
             RemoteDirCheck::UseDefault => None,
             RemoteDirCheck::Explicit(dir) => Some(dir),
         };
-        let items = self.remote_items(cx);
-        let mut captures = Vec::new();
-        for item in &items {
-            if let Some(index) = self
-                .captures
-                .iter()
-                .position(|capture| capture.url == item.url)
-            {
-                captures.push(self.captures.remove(index).transaction_id);
-            }
-        }
-        // 挂接直连且在线 → 局域网直连（一次性投递），否则云端 / 独立直连按条目本身。
-        let route = entry.route();
+        let (items, captures) = build_remote_items(
+            &self.entries,
+            &self.manual_rename(cx),
+            &mut self.captures,
+            &self.capture_names,
+            self.inferred_capture_target.is_some(),
+            || entry.target().to_pref(),
+        );
+        // 捕获指定精确线路；普通、未绑定捕获的表单优先采用设备的在线直连。
+        let route = items
+            .iter()
+            .find_map(|item| {
+                let (_, target) = item.capture_route.as_ref()?;
+                DispatchTarget::from_pref(target)
+            })
+            .unwrap_or_else(|| entry.route());
+        let target_offline =
+            matches!(route, DispatchTarget::Cloud(_)) && entry.online == Some(false);
         (self.on_submit)(
             NewDownloadSubmission::Remote(RemoteSubmission {
-                target: route.clone(),
+                target: route,
+                remember_target: self
+                    .inferred_capture_target
+                    .is_none()
+                    .then(|| entry.target()),
                 device_label: entry.label.clone(),
-                target_offline: matches!(route, DispatchTarget::Cloud(_))
-                    && entry.online == Some(false),
+                target_offline,
                 items,
                 save_dir,
                 captures,
@@ -1667,23 +2213,6 @@ impl NewDownloadView {
         window.remove_window();
     }
 
-    /// 只发链接与文件名的条目：单条时用户改过的文件名优先，否则条目自带的（`out=` 等）。
-    fn remote_items(&self, cx: &App) -> Vec<RemoteItem> {
-        let single = self.entries.len() == 1;
-        let rename = self.rename_value(cx);
-        self.entries
-            .iter()
-            .map(|item| RemoteItem {
-                url: item.url.clone(),
-                file_name: if single && !rename.is_empty() {
-                    Some(rename.clone())
-                } else {
-                    Some(item.file_name.clone()).filter(|name| !name.is_empty())
-                },
-            })
-            .collect()
-    }
-
     /// 交给云端离线下载。http(s) 条目带上表单的取源请求上下文，并把各自的外部捕获事务从表单
     /// 摘出配对（`capture_id`，由离线下载结束事务，窗口释放时不再被忽略）；其余条目的捕获留在
     /// 表单里，随释放一并忽略。
@@ -1692,7 +2221,18 @@ impl NewDownloadView {
             return;
         };
         let draft = self.offline_draft(cx);
-        let items = build_offline_items(&self.entries, &mut self.captures, &draft);
+        let mut items = build_offline_items(&self.entries, &mut self.captures, &draft);
+        if draft.rename.is_empty() {
+            for item in &mut items {
+                if let Some(name) = item
+                    .capture_id
+                    .as_ref()
+                    .and_then(|id| self.capture_names.get(id))
+                {
+                    item.file_name = Some(name.to_string());
+                }
+            }
+        }
         on_offline_submit(items, window, cx);
         window.remove_window();
     }
@@ -1706,7 +2246,7 @@ impl NewDownloadView {
             headers: self.header_map(cx).into_iter().collect(),
             http_user: self.http_user.read(cx).value().trim().to_owned(),
             http_password: self.http_password.read(cx).value().to_string(),
-            rename: self.rename_value(cx),
+            rename: self.manual_rename(cx),
         }
     }
 
@@ -1734,8 +2274,10 @@ impl NewDownloadView {
                 this.picking = false;
                 if let Some(path) = picked {
                     this.category_dir_manually_edited = true;
+                    this.use_subfolder = false;
                     this.save_dir
                         .update(cx, |input, cx| input.set_value(path, window, cx));
+                    this.sync_preflight(window, cx);
                 }
                 cx.notify();
             }) else {
@@ -1747,17 +2289,42 @@ impl NewDownloadView {
     }
 
     fn add_header_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.push_header_row("", "", window, cx);
+        cx.notify();
+    }
+
+    fn push_header_row(
+        &mut self,
+        name: &str,
+        value: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> usize {
         self.header_seq += 1;
         let key_hint = self.strings.header_name.clone();
         let value_hint = self.strings.header_value.clone();
-        let key = cx.new(|cx| InputState::new(window, cx).placeholder(key_hint));
-        let value = cx.new(|cx| InputState::new(window, cx).placeholder(value_hint));
+        let key = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(key_hint)
+                .default_value(name.to_owned())
+        });
+        let value = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(value_hint)
+                .default_value(value.to_owned())
+        });
+        cx.subscribe_in(&key, window, |this, _, event: &InputEvent, window, cx| {
+            if let InputEvent::Change = event {
+                this.sync_category(window, cx);
+            }
+        })
+        .detach();
         self.headers.push(HeaderRow {
             id: self.header_seq,
             key,
             value,
         });
-        cx.notify();
+        self.header_seq
     }
 
     fn set_threads(&mut self, choice: ThreadChoice, window: &mut Window, cx: &mut Context<Self>) {
@@ -1794,6 +2361,7 @@ impl NewDownloadView {
         if let Some(value) = value {
             self.user_agent
                 .update(cx, |input, cx| input.set_value(value, window, cx));
+            self.sync_category(window, cx);
         }
         cx.notify();
     }
@@ -2139,7 +2707,10 @@ impl NewDownloadView {
     /// 「下载到」目标选择（页脚左侧）：本机 / 云设备 / 已配对设备；没有其他设备或选了云端离线
     /// 下载时不显示。
     fn render_target_picker(&self, cx: &mut Context<Self>) -> Option<Div> {
-        if self.offline || self.context.targets.is_empty() {
+        let unavailable = self.target != DispatchTarget::Local
+            && self.target_entry().is_none()
+            && self.has_routed_capture();
+        if self.offline || (self.context.targets.is_empty() && !unavailable) {
             return None;
         }
         let mut options = vec![(
@@ -2154,6 +2725,15 @@ impl NewDownloadView {
                 .map(|entry| (entry.target(), self.target_label(entry), false)),
         );
         let (icon, label) = match self.target_entry() {
+            None if unavailable => (
+                FluxIcon::HardDrive,
+                SharedString::from(
+                    self.translator
+                        .read(cx)
+                        .text("captureRoutingDeviceUnavailable")
+                        .to_owned(),
+                ),
+            ),
             None => (FluxIcon::HardDrive, self.strings.this_device.clone()),
             Some(entry) => (
                 match entry.kind {
@@ -2179,6 +2759,16 @@ impl NewDownloadView {
                 .items_center()
                 .gap(gap)
                 .child(field_hint(self.strings.download_to.clone(), cx).flex_none())
+                .children(
+                    (self.inferred_capture_target.is_some() && !unavailable).then(|| {
+                        let label = self
+                            .translator
+                            .read(cx)
+                            .text("captureRoutingByRule")
+                            .to_owned();
+                        field_hint(label, cx).flex_none()
+                    }),
+                )
                 .child(Self::pick_menu(
                     button,
                     self.target.clone(),
@@ -2312,26 +2902,33 @@ impl NewDownloadView {
             );
             return self.save_field(notice, None, cx);
         }
-        if let Some(entry) = self.target_entry() {
-            let invalid = self.remote_dir_check(entry, cx) == RemoteDirCheck::Invalid;
+        if self.target != DispatchTarget::Local {
+            let entry = self.target_entry();
+            let invalid =
+                entry.filter(|entry| self.remote_dir_check(entry, cx) == RemoteDirCheck::Invalid);
             let control = input_with_action(
-                Input::new(&self.remote_save_dir).control(cx).w_full(),
+                Input::new(&self.remote_save_dir)
+                    .control(cx)
+                    .w_full()
+                    .disabled(entry.is_none()),
                 browse.disabled(true),
                 cx,
             );
             let field = self.save_field(
                 control,
-                (!invalid).then(|| self.strings.remote_dir_hint.clone()),
+                entry
+                    .filter(|_| invalid.is_none())
+                    .map(|_| self.strings.remote_dir_hint.clone()),
                 cx,
             );
             return field
-                .when(invalid, |this| {
+                .when_some(invalid, |this, entry| {
                     this.child(field_error(
                         self.strings.path_invalid_text(entry.path_style),
                         cx,
                     ))
                 })
-                .child(field_hint(self.remote_target_hint(entry), cx));
+                .children(entry.map(|entry| field_hint(self.remote_target_hint(entry), cx)));
         }
         let control = input_with_action(
             self.render_save_dir_input(cx),
@@ -2346,6 +2943,7 @@ impl NewDownloadView {
             .when_some(self.subfolder_target(cx), |field, dir| {
                 field.child(self.render_subfolder_toggle(dir, cx))
             })
+            .children(self.render_file_conflict_warning(cx))
     }
 
     /// 「按名称使用子文件夹」：与上方输入框左右对齐的紧凑开关行（不进 `option_group`，所以不用
@@ -2379,8 +2977,9 @@ impl NewDownloadView {
                         Switch::new("new-download-use-suggested-subfolder")
                             .small()
                             .checked(self.use_subfolder)
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            .on_click(cx.listener(|this, checked: &bool, window, cx| {
                                 this.use_subfolder = *checked;
+                                this.sync_preflight(window, cx);
                                 cx.notify();
                             })),
                     ),
@@ -2461,8 +3060,10 @@ impl NewDownloadView {
                             .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
                                 let value = dir.clone();
                                 this.category_dir_manually_edited = true;
+                                this.use_subfolder = false;
                                 this.save_dir
                                     .update(cx, |input, cx| input.set_value(value, window, cx));
+                                this.sync_preflight(window, cx);
                                 this.save_dir_menu_open = false;
                                 cx.notify();
                             }))
@@ -2505,15 +3106,41 @@ impl NewDownloadView {
     /// 常用项在前（链接 → 文件 → 保存目录），其余收进默认折叠的「高级选项」。
     fn render_form(&self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let tokens = active_theme(cx).tokens().clone();
+        let advanced = self.routed_advanced_options(cx);
+        let translator = self.translator.read(cx);
+        let route_issue = self
+            .capture_target_block()
+            .or_else(|| {
+                self.entries
+                    .iter()
+                    .find_map(|entry| self.capture_for(&entry.url)?.routing_error.as_deref())
+            })
+            .map(|key| translator.text(key).to_owned());
+        let options_issue = (!advanced.is_empty()).then(|| {
+            translator.text_with(
+                "captureRoutingOptionsBlocked",
+                &[("options", &advanced.join(", "))],
+            )
+        });
+        let remaining = (self.capture_groups_remaining > 0).then(|| {
+            translator.text_with(
+                "captureRoutingGroupsRemaining",
+                &[("count", &self.capture_groups_remaining.to_string())],
+            )
+        });
         form(cx)
             .px(tokens.spacing.lg)
             .pt(tokens.spacing.md)
             .pb(tokens.spacing.lg)
+            .children(remaining.map(|text| field_hint(text, cx)))
+            .children(route_issue.map(|text| field_error(text, cx)))
+            .children(options_issue.map(|text| field_error(text, cx)))
             .child(self.render_urls(cx))
             .children(self.render_file_card(window, cx))
             .child(self.render_save_dir(cx))
             .children(
-                (self.offline || self.target_entry().is_none()).then(|| self.render_advanced(cx)),
+                (self.offline || self.target_entry().is_none() || !advanced.is_empty())
+                    .then(|| self.render_advanced(cx)),
             )
     }
 
@@ -2646,6 +3273,46 @@ impl Render for NewDownloadView {
     }
 }
 
+fn restore_removed_capture_target(
+    inferred: &mut Option<(DispatchTarget, DispatchTarget)>,
+    captures: &[PendingCaptureDto],
+    entries: &[UrlEntry],
+    ranges: &UrlRangeExpansion,
+) -> Option<DispatchTarget> {
+    // Overflow clears every parsed row, not the links in the editor.
+    if ranges.limit_exceeded {
+        return None;
+    }
+    let suggested = inferred.as_ref()?.0.to_pref();
+    if captures.iter().any(|capture| {
+        capture.suggested_target.as_deref() == Some(suggested.as_str())
+            && entries.iter().any(|entry| entry.url == capture.url)
+    }) {
+        return None;
+    }
+    inferred.take().map(|(_, previous)| previous)
+}
+
+fn capture_delegation_block(
+    offline: bool,
+    target: &DispatchTarget,
+    entries: &[UrlEntry],
+    captures: &[PendingCaptureDto],
+) -> Option<&'static str> {
+    const REASON: &str = "captureRoutingContextRequired";
+    ((offline || *target != DispatchTarget::Local)
+        && captures.iter().any(|capture| {
+            (capture.routing_error.as_deref() == Some(REASON)
+                || (!offline
+                    && (capture.save_dir_explicit
+                        || capture.has_cookies
+                        || !capture.referrer.trim().is_empty()
+                        || !capture.header_names.is_empty())))
+                && entries.iter().any(|entry| entry.url == capture.url)
+        }))
+    .then_some(REASON)
+}
+
 /// 扩展名匹配（忽略大小写），文件选择器不支持按类型过滤时在结果上兜底。
 fn has_extension(path: &std::path::Path, extensions: &[&str]) -> bool {
     path.extension()
@@ -2665,6 +3332,85 @@ mod context_tests {
 
     use super::*;
     use crate::model::devices::DeviceKind;
+
+    #[test]
+    fn correcting_an_oversized_range_keeps_the_original_capture_destination() {
+        let url = "https://host.test/captured.zip";
+        let mut captures = vec![
+            serde_json::from_value(json!({
+                "transactionId": "capture", "url": url, "createdAtUnixMs": 0,
+                "suggestedTarget": "cloud:rule"
+            }))
+            .unwrap(),
+        ];
+        let mut inferred = Some((cloud("rule"), cloud("remembered")));
+        let oversized = parse_manual_input(
+            &format!("{url}\nhttps://host.test/[0-1000]"),
+            &HashSet::new(),
+            |_| false,
+        );
+        assert!(oversized.ranges.limit_exceeded);
+        let corrected = parse_manual_input(url, &HashSet::new(), |_| false);
+        for draft in [&oversized, &corrected] {
+            assert_eq!(
+                restore_removed_capture_target(
+                    &mut inferred,
+                    &captures,
+                    &draft.entries,
+                    &draft.ranges,
+                ),
+                None
+            );
+        }
+        let (items, dismissed) = build_remote_items(
+            &corrected.entries,
+            "",
+            &mut captures,
+            &Default::default(),
+            inferred.is_some(),
+            || "cloud:remembered".into(),
+        );
+        assert!(dismissed.is_empty());
+        assert_eq!(items[0].url, url);
+        assert_eq!(
+            items[0].capture_route,
+            Some(("capture".into(), "cloud:rule".into()))
+        );
+        assert_eq!(
+            restore_removed_capture_target(&mut inferred, &captures, &[], &corrected.ranges),
+            Some(cloud("remembered"))
+        );
+    }
+
+    #[test]
+    fn context_required_capture_is_local_only_even_in_cloud_offline_mode() {
+        let blocked: PendingCaptureDto = serde_json::from_value(json!({
+            "transactionId": "blocked",
+            "url": "https://example.com/private.zip",
+            "createdAtUnixMs": 0,
+            "routingError": "captureRoutingContextRequired"
+        }))
+        .unwrap();
+        let captures = [blocked];
+        let mut entries = vec![capture_entry("https://example.com/public.zip", "")];
+        let local = DispatchTarget::Local;
+        assert_eq!(
+            capture_delegation_block(true, &local, &entries, &captures),
+            None
+        );
+
+        entries.push(capture_entry(&captures[0].url, ""));
+        for (offline, target) in [(true, local.clone()), (false, cloud("phone"))] {
+            assert_eq!(
+                capture_delegation_block(offline, &target, &entries, &captures),
+                Some("captureRoutingContextRequired")
+            );
+        }
+        assert_eq!(
+            capture_delegation_block(false, &local, &entries, &captures),
+            None
+        );
+    }
 
     fn device(id: &str) -> DeviceEntry {
         DeviceEntry {

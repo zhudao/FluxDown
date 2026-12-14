@@ -83,6 +83,8 @@ class MappingTest {
         assertEquals(SeedingStatus.Seeding, task.seedingStatus)
         assertEquals(6L, task.sourceBytes.total)
         assertEquals(1_700_000_000L, task.createdAt)
+        assertNull(task.offlineFailureRevision)
+        assertEquals(3_000_000_000L, task(status = 4, seeding = 0).toCore().offlineFailureRevision)
         assertEquals(TaskStatus.Unknown, task(status = 99, seeding = 99).toCore().status)
         assertFalse(task.btSequential)
         assertFalse(task.btFirstLastPiecesFirst)
@@ -107,6 +109,21 @@ class MappingTest {
         assertEquals(524_288L, task.btDownloadLimitBps)
         assertEquals(big, task.seedUploadLimitBps)
         assertTrue(task.btSuperSeeding)
+    }
+
+    @Test
+    fun taskDtoPreservesActualDirectoryFact() {
+        assertFalse(task(status = 3, seeding = 0).toCore().isDirectory)
+        val directory = task(status = 3, seeding = 0, isDirectory = true).toCore()
+        assertTrue(directory.isDirectory)
+    }
+
+    @Test
+    fun taskDtoKeepsDuplicateDownloadCompleted() {
+        val duplicate = task(status = 3, seeding = 0, duplicateDownload = true).toCore()
+        assertEquals(TaskStatus.Completed, duplicate.status)
+        assertTrue(duplicate.duplicateDownload)
+        assertFalse(task(status = 3, seeding = 0).toCore().duplicateDownload)
     }
 
     @Test
@@ -277,7 +294,19 @@ class MappingTest {
     @Test
     fun importBatchMapsCommonAndItemsToTheWire() {
         val common = CreateTaskRequest(url = "", saveDir = "/d", segments = 4, queueId = "q", startPaused = true, headers = mapOf("X" to "1"), offeredSaveDir = "/o", unattended = true)
-        val dto = ImportBatch(common, listOf(ImportItem("https://a/1", "one.bin", "sha256=ab"), ImportItem("https://a/2"))).toDto()
+        val capture = common.copy(
+            url = "https://a/play", fileName = "clip.mp4", freshDownload = true, hlsHint = true, nameIsHint = true,
+        ).toDto()
+        assertTrue(capture.freshDownload)
+        assertTrue(capture.hlsHint)
+        assertTrue(capture.nameIsHint)
+        val dto = ImportBatch(
+            common,
+            listOf(
+                ImportItem("https://a/1", "one.bin", "sha256=ab", nameIsHint = true),
+                ImportItem("https://a/2", hlsHint = true),
+            ),
+        ).toDto()
         assertEquals("/d", dto.common.saveDir)
         assertEquals("/o", dto.common.offeredSaveDir)
         assertTrue(dto.common.unattended)
@@ -286,7 +315,10 @@ class MappingTest {
         assertTrue(dto.common.startPaused)
         assertEquals(mapOf("X" to "1"), dto.common.headers)
         assertEquals(
-            listOf(ImportItemDto("https://a/1", "one.bin", "sha256=ab"), ImportItemDto("https://a/2", "", "")),
+            listOf(
+                ImportItemDto(url = "https://a/1", fileName = "one.bin", checksum = "sha256=ab", hlsHint = false, nameIsHint = true),
+                ImportItemDto(url = "https://a/2", fileName = "", checksum = "", hlsHint = true, nameIsHint = false),
+            ),
             dto.items,
         )
     }
@@ -386,6 +418,12 @@ class MappingTest {
         sections = emptyMap(),
     )
 
+    @Test
+    fun taskDtoPreservesCapturedRequestMethod() {
+        assertEquals("POST", task(status = 4, seeding = 0, requestMethod = "POST").toCore().requestMethod)
+        assertEquals("", task(status = 4, seeding = 0).toCore().requestMethod)
+    }
+
     private fun task(
         status: Int,
         seeding: Int,
@@ -394,14 +432,20 @@ class MappingTest {
         btDownloadLimitBps: Long = 0,
         seedUploadLimitBps: Long = 0,
         btSuperSeeding: Boolean = false,
+        isDirectory: Boolean = false,
+        duplicateDownload: Boolean = false,
+        requestMethod: String = "",
     ) = TaskDto(
         taskId = "t1", url = "https://example.com/a.bin", originUrl = "", fileName = "a.bin", saveDir = "/data",
         status = status, downloadedBytes = 5, totalBytes = 10, errorMessage = "", createdAt = 1_700_000_000,
-        completedAt = 0, queueId = "main", groupId = "", rssSourceId = "", fileMissing = false, autoRoute = "",
+        offlineFailureRevision = if (status == 4) 3_000_000_000L else null,
+        completedAt = 0, queueId = "main", groupId = "", rssSourceId = "", fileMissing = false,
+        isDirectory = isDirectory, autoRoute = "",
         sourceCdn = 1, sourceProxy = 2, sourceNic = 3, uploadedBytes = 0, seedingStatus = seeding,
         seedingMessage = "", seedingTimeSecs = 0,
         btSequential = btSequential, btFirstLastPiecesFirst = btFirstLastPiecesFirst,
         btDownloadLimitBps = btDownloadLimitBps, seedUploadLimitBps = seedUploadLimitBps, btSuperSeeding = btSuperSeeding,
-        requestMethod = "",
+        duplicateDownload = duplicateDownload,
+        requestMethod = requestMethod,
     )
 }

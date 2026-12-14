@@ -49,6 +49,10 @@ jobs:
               - 'native/**'
               - 'crates/**'
               - 'scripts/desktop-dev/**'
+              - 'packaging/uos/**'
+              - 'packaging/macos/**'
+              - 'scripts/package_gpui_macos.sh'
+              - 'scripts/macos-compat/**'
               - 'assets/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
@@ -87,6 +91,7 @@ jobs:
               - 'mobile/Android/**'
               - 'native/**'
               - 'crates/i18n/**'
+              - 'crates/downloads/tests/fixtures/bt_selection_cases.json'
               - 'third_party/**'
               - 'assets/logo/**'
               - 'assets/i18n/**'
@@ -136,7 +141,44 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: python3 .github/scripts/check_ci_paths.py
+      - uses: oven-sh/setup-bun@v2
+      - uses: go-task/setup-task@v1
+      - run: task check:ci-paths
+
+  # 每次从当前提交重新提取。只缓存工具与第三方依赖，不复用项目证明结果。
+  formal:
+    name: Lean memory and hax proofs
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@v2
+      - uses: go-task/setup-task@v1
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Lean toolchain manager
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y elan
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.elan/toolchains
+            ~/.cargo/bin/cargo-hax
+            proofs/foundation/.lake/packages
+          key: formal-${{ runner.os }}-hax-0.5.0-${{ hashFiles('hax.toml', 'proofs/*/lean-toolchain', 'proofs/*/lake-manifest.json') }}
+      - run: task formal:setup
+      - run: task formal
+        env:
+          FORMAL_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          GH_TOKEN: ${{ github.token }}
 
   rust-lint:
     name: Rust fmt + clippy
@@ -146,7 +188,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install system dependencies
+      - &linux-desktop-deps
+        name: Install system dependencies
         run: |
           sudo apt-get update -y
           sudo apt-get install -y \
@@ -189,8 +232,49 @@ jobs:
       # 发布对齐：Linux 桌面包与 release.yml build-linux 同一条命令（同 runner 镜像）。agent 的
       # desktop 特性与 GPUI 同次构建时依赖特性合并（v0.5.8 ashpd tokio+async-io compile_error），
       # 只有这条组合能暴露。check 不做代码生成，几分钟内完成。
-      - name: release desktop build combination (check)
+      - &linux-desktop-check
+        name: release desktop build combination (check)
         run: cargo check --locked -p fluxdown_ui_app -p fluxdown_agent -p fluxdown_daemon -p fluxdown_nmh --features fluxdown_agent/desktop --bins
+
+  macos-compat:
+    name: macOS deployment targets and imports
+    needs: changes
+    if: needs.changes.outputs.rust == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-macos-compat
+      - run: bun test scripts/macos-compat
+      - run: bash scripts/macos-compat/launch.test.sh
+      # 与正式包共用合并和审计入口。CI 不做全量 LTO，正式包签名前仍检查实际交付物。
+      - name: Audit universal app before signing
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "false"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
+        run: scripts/package_gpui_macos.sh
+      - name: Verify native dyld startup through LC_MAIN
+        run: bash scripts/macos-compat/launch.sh build/gpui-macos/work/dmg_src/FluxDown.app arm64 "$(sw_vers -productVersion)"
+
+  linux-arm64:
+    name: UOS desktop (ARM64)
+    needs: changes
+    if: needs.changes.outputs.rust == 'true' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-22.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - *linux-desktop-deps
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ci-linux-arm64
+      - *linux-desktop-check
 
   windows-tls:
     name: Windows download TLS (${{ matrix.runner }})

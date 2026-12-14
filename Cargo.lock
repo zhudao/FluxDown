@@ -2526,7 +2526,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 3.0.10",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -2924,7 +2924,7 @@ version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ab8ecd87370524b461f8557c119c405552c396ed91fc0a8eec68679eab26f94a"
 dependencies = [
- "libloading 0.8.9",
+ "libloading 0.7.4",
 ]
 
 [[package]]
@@ -3577,6 +3577,7 @@ dependencies = [
  "fs2",
  "futures-util",
  "gtk",
+ "h2",
  "hex 0.4.3",
  "image",
  "keepawake",
@@ -3661,6 +3662,7 @@ dependencies = [
  "fluxdown_protocol",
  "fs2",
  "futures-util",
+ "libc",
  "mimalloc",
  "serde",
  "serde_json",
@@ -3669,6 +3671,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "uuid",
+ "windows-sys 0.59.0",
  "winresource",
  "zip",
 ]
@@ -3721,6 +3724,7 @@ dependencies = [
  "sha2 0.10.9",
  "sqlx",
  "suppaftp",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -3952,6 +3956,7 @@ dependencies = [
  "fluxdown_ui_i18n",
  "fluxdown_ui_icon_pack",
  "fluxdown_ui_theme",
+ "futures-channel",
  "gpui-base",
  "gpui-component",
  "gpui-fast",
@@ -5243,8 +5248,6 @@ dependencies = [
 [[package]]
 name = "gpui-fps"
 version = "0.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "297861c3cc793a232ad3328758d2350ff137bea09596453bd3567dcd03f14a27"
 dependencies = [
  "core-graphics 0.24.0",
  "gpui-fast",
@@ -6344,7 +6347,7 @@ dependencies = [
  "js-sys",
  "log",
  "wasm-bindgen",
- "windows-core 0.62.2",
+ "windows-core 0.57.0",
 ]
 
 [[package]]
@@ -8103,8 +8106,6 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 [[package]]
 name = "nix"
 version = "0.30.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "74523f3a35e05aba87a1d978330aef40f67b0304ac79c1c00b294c9830543db6"
 dependencies = [
  "bitflags 2.13.2",
  "cfg-if",
@@ -9894,8 +9895,6 @@ dependencies = [
 [[package]]
 name = "quickjs-jit-runtime"
 version = "0.14.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "21a3532f21b3443082ea852c876c5bc7a46d4901e3253cd565927549537d6916"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -12232,7 +12231,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.52.0",

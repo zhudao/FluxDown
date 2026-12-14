@@ -2,16 +2,24 @@ import { afterEach, beforeEach, describe, expect, mock, spyOn, test, vi, type Mo
 import { createStorageArea } from "@/utils/storage-mock.test-util";
 import type { ApiResponse, DownloadRequest } from "@/utils/native-messaging";
 import type { Browser } from "wxt/browser";
+import { remoteSendDownloadRequest } from "@/utils/remote-server";
+import { BrowserDownloadSourceCapture } from "./browser-download-source";
+import type { PersistedTab } from "./tab-restore";
 
 const local = createStorageArea();
 const sync = createStorageArea();
+const storage = { local, sync, session: undefined as ReturnType<typeof createStorageArea> | undefined };
 const browserDownload = mock(async (_options: Browser.downloads.DownloadOptions) => 1);
 const notification = mock((_options: { message: string }) => {});
 const remoteUrl = "https://handoff.example.com";
 const remoteToken = "connection-for-routing-test";
 const nativeDownloadUrls: string[] = [];
+const nmhFrames: Record<string, unknown>[] = [];
+let nativeBatchReply: Record<string, unknown> | undefined;
+const nativeTaskReplies: Record<string, unknown>[] = [];
+const nativeTaskPosts: { action: string; taskId?: string; op?: string; connection: object }[] = [];
 let nativeDownloadReply: Record<string, unknown> | undefined;
-let heldNativeDownload: { url: string; reply?: () => void } | undefined;
+let heldNativeDownload: { url: string; reply?: (data?: object) => void } | undefined;
 const availableDownloads = new Map<number, Browser.downloads.DownloadItem>();
 const erasedDownloads = new Set<number>();
 async function interruptDownload(id: number) {
@@ -47,25 +55,39 @@ const settingsFixture = {
 } as const;
 mock.module("wxt/browser", () => ({
   browser: {
-    storage: { local, sync },
+    storage,
     runtime: {
+      id: "test-extension",
       getPlatformInfo: async () => ({ os: "linux" }),
+      sendMessage: async ({ type }: { type: string }) => {
+        if (type === "diagnostics-record") return { ok: true };
+        throw new Error(`Unexpected runtime message: ${type}`);
+      },
       connectNative: () => {
+        const connection = {};
         let onMessage: (reply: object) => void;
         let connected = true;
         return {
           onMessage: { addListener: (listener: typeof onMessage) => { onMessage = listener; } },
           onDisconnect: { addListener: () => {} },
           disconnect: () => { connected = false; },
-          postMessage: ({ action, url, msg_id }: { action: string; url?: string; msg_id: number }) => {
-            if (action === "download" && url) nativeDownloadUrls.push(url);
-            // A timeout after the host received the download, and two failed ping attempts.
-            const reply = action === "download" ? nativeDownloadReply : undefined;
+          postMessage: (frame: Record<string, unknown>) => {
+            nmhFrames.push(frame);
+            const { action, url, items, msg_id, taskId, op } = frame as {
+              action: string; url?: string; items?: { url: string }[]; msg_id: number; taskId?: string; op?: string;
+            };
+            const firstUrl = action === "batch_download" ? items?.[0]?.url : action === "download" ? url : undefined;
+            if (firstUrl) nativeDownloadUrls.push(firstUrl);
+            let reply = action === "download" ? nativeDownloadReply : action === "batch_download" ? nativeBatchReply : undefined;
+            if (action === "task_op" || action === "open_file" || action === "reveal_file") {
+              nativeTaskPosts.push({ action, taskId, op, connection });
+              reply = nativeTaskReplies.shift();
+            }
             const receive = () => {
               if (connected) onMessage({ success: false, message: "timeout", ...reply, msg_id });
             };
-            if (action === "download" && heldNativeDownload && url === heldNativeDownload.url) {
-              heldNativeDownload.reply = () => { if (connected) onMessage({ success: true, msg_id }); };
+            if (heldNativeDownload && firstUrl === heldNativeDownload.url) {
+              heldNativeDownload.reply = (data) => { if (connected) onMessage({ success: true, msg_id, data }); };
             } else {
               queueMicrotask(receive);
             }
@@ -73,8 +95,15 @@ mock.module("wxt/browser", () => ({
         };
       },
     },
-    cookies: { getAll: async () => [] },
-    tabs: { create: async () => { throw new Error("Browser refused protocol navigation"); } },
+    cookies: {
+      getAll: async (): Promise<Browser.cookies.Cookie[]> => [],
+      getAllCookieStores: async () => [{ id: "test-store", tabIds: [11, 1293, 18201] }],
+    },
+    tabs: {
+      query: async () => [{ id: 1, url: "https://site.example/watch" }],
+      create: async () => { throw new Error("Browser refused protocol navigation"); },
+    },
+    scripting: { executeScript: async () => [] },
     downloads: {
       download: browserDownload,
       cancel,
@@ -95,6 +124,7 @@ mock.module("wxt/browser", () => ({
       onBeforeRedirect: { addListener: addBeforeRedirect },
       onSendHeaders: { addListener: addSendHeaders },
       onCompleted: { addListener: addCompleted },
+      onErrorOccurred: { addListener: () => {} },
       onHeadersReceived: { addListener: addHeadersReceived },
     },
     alarms: { get: async () => undefined, create: async () => {}, clear: async () => {} },
@@ -110,7 +140,7 @@ let checkFluxDownAvailableWithRetry: Mock<typeof probeLiveRoutes>;
 let restoreWarmup: () => void;
 
 // Load after installing the browser fixture; dispatch spies are scoped to each test.
-const { canTakeOverDownload, fallbackAfterSendFailure, sendToFluxDown } = await import("./sender");
+const { canTakeOverDownload, canUseLegacyProtocol, fallbackAfterSendFailure, manualReplayContext, sendToFluxDown } = await import("./sender");
 const nativeMessaging = await import("@/utils/native-messaging");
 const { extractAuthFromCache, installRequestCache, requestHeaderCache, requestRecordCache, sawNetworkRequest } = await import("./request-cache");
 const { isBodylessGet } = await import("./request-record");
@@ -145,7 +175,7 @@ function listenForRequests() {
   addHeadersReceived.mockClear();
   addCompleted.mockClear();
   try {
-    installRequestCache();
+    installRequestCache(() => false);
   } finally {
     for (const result of intervals.mock.results) {
       if (result.type === "return") clearInterval(result.value);
@@ -203,6 +233,7 @@ async function flushBrowserEvents() {
 const downloadItem = (id: number, downloadUrl = url, finalUrl?: string, startedAt = responseTime + 1) => ({
   id, url: downloadUrl, finalUrl, filename: "archive.zip", startTime: new Date(startedAt).toISOString(),
   mime: "application/zip", fileSize: 10_000_000, state: "in_progress",
+  ...(id === 1 ? { byExtensionId: "test-extension" } : {}),
 } as Browser.downloads.DownloadItem);
 
 function observeGet(id: string, headers: Record<string, string>, cookies = "", time = responseTime) {
@@ -228,6 +259,9 @@ beforeEach(async () => {
   restoreSettings = () => Object.assign(settings, previous);
   url = `https://oa.example.com/api/export?case=${(seq += 1)}`;
   dispatched.length = 0;
+  nativeTaskPosts.length = 0;
+  nativeTaskReplies.length = 0;
+  nmhFrames.length = 0;
   responseTime = Date.now();
   response = { success: true, channel: "local" };
   browserDownload.mockClear();
@@ -302,9 +336,9 @@ describe("sendToFluxDown 自动拦截去重接线", () => {
 
 test("confirmed non-delivery restores an authenticated download once for duplicate interceptions", async () => {
   const headers = { Authorization: "Bearer session", Range: "bytes=0-2047", "User-Agent": navigator.userAgent };
-  requestHeaderCache.set(url, { headers, cookies: "", ts: Date.now(), navigationPreload: false });
+  const capturedRequest = capturedGet("same-request", headers);
   response = { success: false, channel: "local", message: "app_not_reached" };
-  const input = { url, filename: "capture.zip", origin: "intercept" as const };
+  const input = { url, filename: "capture.zip", origin: "intercept" as const, capturedRequest };
   await Promise.all([
     sendToFluxDown({ ...input, downloadId: 1 }),
     sendToFluxDown({ ...input, downloadId: 2 }),
@@ -331,7 +365,7 @@ test.each([
   settings.fallbackOnReject = false;
   try {
     response = { success: false, channel: "local", message: "capture unavailable", ...flags };
-    await sendToFluxDown({ url, origin: "intercept" });
+    await sendToFluxDown({ url, origin: "intercept", capturedRequest: capturedGet("public") });
 
     expect(browserDownload.mock.calls).toEqual(restores ? [[{ url }]] : []);
   } finally {
@@ -340,11 +374,8 @@ test.each([
 });
 
 test("confirmed non-delivery notifies instead of replacing a credentialed request with a context-free GET", async () => {
-  requestHeaderCache.set(url, {
-    headers: {}, cookies: "session=private", ts: Date.now(), navigationPreload: false,
-  });
   response = { success: false, channel: "local", message: "app_not_reached" };
-  await sendToFluxDown({ url, origin: "intercept" });
+  await sendToFluxDown({ url, origin: "intercept", capturedRequest: capturedGet("private", {}, "session=private") });
 
   expect(browserDownload).not.toHaveBeenCalled();
   expect(notification.mock.calls.map(([options]) => options.message)).toContain(url);
@@ -1051,7 +1082,7 @@ test.each(["manual", "intercept"] as const)(
     settings.enableFluxdownProtocol = true;
     try {
       const origin = mode === "intercept" ? mode : undefined;
-      const input = { url, origin, filename: "archive.zip" };
+      const input = { url, origin, filename: "archive.zip", capturedRequest: origin ? capturedGet("public") : undefined };
       const send = sendToFluxDown(input);
       const [first] = await Promise.all(origin ? [send, sendToFluxDown(input)] : [send]);
       expect(first.success).toBe(false);
@@ -1107,6 +1138,31 @@ test("a reachable automatic route stays available after an uncertain remote deli
   expect(browserDownload).not.toHaveBeenCalled();
 });
 
+test("native capture waits for a 13s receipt and two 10s dispatches without replaying either request", async () => {
+  vi.useFakeTimers();
+  try {
+    for (const delays of [[13_000], [10_000, 10_000]]) {
+      nativeDownloadUrls.length = 0;
+      const items = delays.map((_, index) => ({ url: `${url}&part=${index}` }));
+      const held: NonNullable<typeof heldNativeDownload> = { url: items[0].url };
+      heldNativeDownload = held;
+      const result = items.length === 1
+        ? nativeMessaging.nmhSendDownloadRequest(items[0])
+        : nativeMessaging.nmhSendBatchDownloadRequest(items);
+      for (const delay of delays) {
+        vi.advanceTimersByTime(delay);
+        await flushBrowserEvents();
+      }
+      const data = { dispatchedCount: items.length, taskIds: items.map((_, index) => `created-${index}`) };
+      held.reply!(data);
+      expect(await result).toMatchObject({ success: true, data });
+      expect(nativeDownloadUrls).toEqual([items[0].url]);
+    }
+  } finally {
+    heldNativeDownload = undefined;
+  }
+});
+
 test("an uncertain automatic reply can refresh routes without disconnecting another admission", async () => {
   const settings = await getCachedSettings();
   settings.remoteMode = "off";
@@ -1160,11 +1216,11 @@ test("only a definite native pre-send refusal can fall back to the configured re
   }
 });
 
-test("HTTP confirmation queue refusal restores a public browser download once", async () => {
+test.each(["queue_full", "capture_not_admitted"])("HTTP %s refusal restores a public browser download once", async (code) => {
   const remote = spyOn(globalThis, "fetch").mockImplementation(async (target, init) => {
     if (target !== `${remoteUrl}/download`) throw new Error(`Unexpected fetch: ${target}`);
     expect(init?.redirect).toBe("error");
-    return Response.json({ success: false, code: "queue_full" }, { status: 503 });
+    return Response.json({ success: false, code }, { status: 503 });
   });
   nativeDownloadReply = { message: "app_not_reached" };
   sendDownloadRequest.mockImplementation(sendViaLiveRoutes);
@@ -1196,11 +1252,11 @@ test("a failed local retry probe routes only the next automatic capture straight
     const first = url;
     const next = `${url}&next`;
     const explicit = `${url}&explicit`;
-    expect(await sendToFluxDown({ url: first, origin: "intercept" })).toMatchObject({
+    expect(await sendToFluxDown({ url: first, origin: "intercept", capturedRequest: capturedGet("first", {}, "", first) })).toMatchObject({
       success: false, channel: "local", deliveryUncertain: true,
     });
     expect(isAppKnownDown()).toBe(false);
-    expect(await sendToFluxDown({ url: next, origin: "intercept" })).toMatchObject({
+    expect(await sendToFluxDown({ url: next, origin: "intercept", capturedRequest: capturedGet("next", {}, "", next) })).toMatchObject({
       success: true, channel: "remote",
     });
     expect(await sendToFluxDown({ url: explicit, channel: "local" })).toMatchObject({
@@ -1247,7 +1303,7 @@ test("a remote redirect cannot replay an automatic admission or trigger a browse
     sendDownloadRequest.mockImplementation(sendViaLiveRoutes);
     nativeDownloadUrls.length = 0;
 
-    expect(await sendToFluxDown({ url, origin: "intercept" })).toMatchObject({
+    expect(await sendToFluxDown({ url, origin: "intercept", capturedRequest: capturedGet("remote") })).toMatchObject({
       success: false, channel: "remote", deliveryUncertain: true,
     });
     expect(admissions).toBe(1);
@@ -1279,22 +1335,16 @@ test("canceled remote captures replay a public GET with only the default UA but 
   const cookie = `${url}&cookie`;
   const capturedUA = `${url}&ua`;
   const plain = `${url}&plain`;
-  for (const [target, headers, cookies] of [
+  const contexts = ([
     [auth, { Authorization: "Bearer session" }, ""],
     [referrer, { Referer: "https://oa.example.com/export" }, ""],
     [cookie, {}, "session=abc"],
     [capturedUA, { "User-Agent": "Captured agent" }, ""],
     [plain, { "User-Agent": navigator.userAgent, "Sec-Fetch-Mode": "navigate" }, ""],
-  ] as const) {
-    requestHeaderCache.set(target, { headers, cookies, ts: Date.now(), navigationPreload: false });
-  }
-  const contexts = [
-    { url: auth },
-    { url: referrer },
-    { url: cookie },
-    { url: capturedUA },
-    { url: plain, referrer: "https://oa.example.com/source" },
-  ];
+  ] as const).map(([target, headers, cookies]) => ({
+    url: target,
+    capturedRequest: capturedGet(target, headers, cookies, target),
+  }));
   const rejected = Object.fromEntries(contexts.map(({ url }) => [url, "rejected"]));
   const statusFetch = spyOn(globalThis, "fetch").mockImplementation(async () =>
     Response.json({ success: true, data: { statuses: rejected } }),
@@ -1367,6 +1417,408 @@ test("a magnet still opens the configured FluxDown protocol during NMH cooldown"
   }
 });
 
+test("智能接管导出的 M3U 歌单时保留原文件和长度，不声明下载媒体", async () => {
+  const { DEFAULT_SETTINGS } = await import("@/utils/settings");
+  Object.assign(await getCachedSettings(), DEFAULT_SETTINGS);
+  const onFilename = await listenForFilenames();
+  url = "https://radio.example/export?id=123";
+  const mime = "audio/x-mpegurl";
+  const item = { ...downloadItem(18200), filename: "stations.m3u", mime, fileSize: 20487 };
+  capturedGet("radio");
+  requestRecordCache.recordResponse("radio", url, "GET", responseTime, mime, Date.now());
+  onFilename(item, () => {});
+  await Bun.sleep(0);
+
+  expect(cancel.mock.calls).toEqual([[item.id]]);
+  expect(dispatched).toHaveLength(1);
+  expect(dispatched[0]).toMatchObject({ url, filename: item.filename, mimeType: mime, fileSize: item.fileSize });
+  expect(dispatched[0].hlsHint).toBeUndefined();
+});
+
+test("路径上的 HLS 后缀保留免探测标记，查询参数中的文件名不改变意图", async () => {
+  const mimeType = "application/vnd.apple.mpegurl";
+  const stream = "https://cdn.example/list.M3U8?sign=a%2Fb";
+  const file = "https://radio.example/export?name=list.m3u8";
+  for (const url of [stream, file]) await sendToFluxDown({ url, mimeType, fileSize: 20487 });
+  expect(dispatched[0]).toMatchObject({ url: stream, hlsHint: true, fileSize: -1 });
+  expect(dispatched[1]).toMatchObject({ url: file, mimeType, fileSize: 20487 });
+  expect(dispatched[1].hlsHint).toBeUndefined();
+});
+
+describe("HLS 清单的浏览器请求上下文", () => {
+  const tabId = 18301;
+  const page = "https://site.example/watch";
+  const target = "https://cdn.example/encfile?sign=a%2Fb&cb=1";
+  const frame = { tabId, frameId: 7, documentId: "watch" };
+  const mime = "application/octet-stream";
+
+  async function setup() {
+    const { installSniff, playlistContext } = await import("./sniff");
+    const { normalizeHlsPlaylist, parseHlsResponse } = await import("@/utils/hls-playlist");
+    const text = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\nseg.ts\n#EXT-X-ENDLIST\n";
+    const playlist = normalizeHlsPlaylist(parseHlsResponse(text, target, mime))!;
+    (await getCachedSettings()).resourceSniffing = true;
+    tabState.syncTabPageUrl(tabId, page, "document");
+    listenForRequests();
+    installSniff();
+    const send = addSendHeaders.mock.calls[0][0];
+    const receive = addHeadersReceived.mock.calls.at(-1)![0];
+    let id = 0;
+    function start(token: string, scope = frame, url = target, requestId = String(++id)) {
+      const req = { ...scope, url, requestId, type: "xmlhttprequest", method: "GET", timeStamp: Date.now() };
+      const requestHeaders = token ? [
+        { name: "Cookie", value: `session=${token}` }, { name: "X-Playback", value: token },
+        { name: "Authorization", value: `Bearer ${token}` }, { name: "Range", value: "bytes=0-4" },
+      ] : [];
+      send({ ...req, requestHeaders } as Parameters<SendHeaders>[0]);
+      return (statusCode = 200, contentType = mime, size = 20487) => receive({
+        ...req, statusCode, responseHeaders: [
+          { name: "Content-Type", value: contentType }, { name: "Content-Length", value: String(size) },
+        ],
+      } as Parameters<HeadersReceived>[0]);
+    }
+    function body(scope = frame, via: "fetch" | "xhr" = "fetch") {
+      tabState.addHlsPlaylist(scope.tabId, target, playlist, page, via, playlistContext(target, scope));
+      return tabState.getResources(scope.tabId).find((r) => r.url === target)!;
+    }
+    return { start, body, ...await import("./downloads") };
+  }
+
+  afterEach(() => tabState.removeTab(tabId));
+
+  test("同站换页后只由新请求替换预取清单，面板与投递切回 MP4 直链", async () => {
+    const { start, body, downloadCandidate, downloadResources } = await setup();
+    const { buildTabView } = await import("./tab-view");
+    const { allRows } = await import("./view-model");
+    start("playlist")();
+    const { id } = body();
+    const late = start("late");
+    tabState.syncTabPageUrl(tabId, page + "/next", "push");
+    late(200, "video/mp4");
+    expect(tabState.getResources(tabId)[0]).toMatchObject({ carried: true, cookies: "session=playlist" });
+    start("current")(206, "video/mp4", 8_200_000);
+    const [row] = allRows(await buildTabView(tabId, { withHandoff: false }));
+    expect(row.candidate.source).toBe("direct");
+    await downloadCandidate(tabId, row.candidate.id, undefined, "local");
+    await downloadResources(tabId, [id], "local");
+    expect(dispatched).toHaveLength(2);
+    for (const item of dispatched) {
+      expect(item).toMatchObject({ url: target, cookies: "session=current", fileSize: 8_200_000, mimeType: "video/mp4" });
+      expect(item.hlsHint).toBeUndefined();
+    }
+  });
+
+  test("跨源重定向的清单只使用最终签名地址和对应请求的认证信息", async () => {
+    const { start, body, downloadResources } = await setup();
+    const source = "https://site.example/playlist";
+    start("initial", frame, source, "redirect")(302, "application/vnd.apple.mpegurl");
+    expect(tabState.getResources(tabId)).toHaveLength(0);
+    start("final", frame, target, "redirect")();
+
+    const resource = body();
+    expect(resource).toMatchObject({ url: target, headers: { Authorization: "Bearer final" } });
+    await downloadResources(tabId, [resource.id], "local");
+    expect(dispatched).toHaveLength(1);
+    expect(dispatched[0]).toMatchObject({
+      url: target, hlsHint: true, cookies: "session=final", headers: { Authorization: "Bearer final" },
+    });
+  });
+
+  test("仅正文识别时重复下载与缓存淘汰后均保留过滤后的认证头", async () => {
+    const { start, body, downloadCandidate, downloadResources } = await setup();
+    const { buildTabView } = await import("./tab-view");
+    const { allRows } = await import("./view-model");
+    start("A")();
+    expect(tabState.getResources(tabId)).toHaveLength(0);
+    const resource = body();
+    expect(resource.headers).toEqual({ "X-Playback": "A", Authorization: "Bearer A" });
+    const [row] = allRows(await buildTabView(tabId, { withHandoff: false }));
+    await downloadCandidate(tabId, row.candidate.id, undefined, "local");
+    expect(sawNetworkRequest(target)).toBe(true);
+    await downloadCandidate(tabId, row.candidate.id, undefined, "local");
+    start("B")(); // 清单正文不变，页面钩子不会重复上报。
+    requestHeaderCache.prune(Date.now() + 90_000);
+    await downloadResources(tabId, [resource.id], "local");
+    expect(dispatched.map((r) => r.headers?.["X-Playback"])).toEqual(["A", "A", "B"]);
+    expect(dispatched.map((r) => r.cookies)).toEqual(["session=A", "session=A", "session=B"]);
+    for (const r of dispatched) {
+      expect(r).toMatchObject({ url: target, hlsHint: true });
+      expect(r.headers?.Range).toBeUndefined();
+      expect(r.headers?.Cookie).toBeUndefined();
+    }
+  });
+
+  test("同 URL 交错请求按标签页和帧隔离，单条与批量共用同一策略", async () => {
+    const { start, body, downloadResources } = await setup();
+    const batch = spyOn(dispatch, "sendBatchDownloadRequest").mockResolvedValue({ success: true, channel: "local" });
+    try {
+      const own = start("A");
+      start("other-frame", { ...frame, frameId: 8 })();
+      start("other-tab", { ...frame, tabId: tabId + 1 }, target, "other-tab")();
+      own();
+      const resource = body(frame, "xhr");
+      expect(resource.headers?.["X-Playback"]).toBe("A");
+      await downloadResources(tabId, [resource.id], "local");
+      expect(dispatched[0].headers?.["X-Playback"]).toBe("A");
+      expect(extractAuthFromCache("other-tab", target).headers?.["X-Playback"]).toBe("other-tab");
+      tabState.ingestResources(tabId, page, [{
+        url: "https://cdn.example/file.mp4", type: "video", detectedBy: "webRequest", size: 1_000_000,
+      }]);
+      await downloadResources(tabId, tabState.getResources(tabId).map((r) => r.id), "local");
+      const [items] = batch.mock.calls[0];
+      expect(items.find((r) => r.url === target)).toMatchObject({
+        cookies: "session=A", headers: { "X-Playback": "A" }, hlsHint: true,
+      });
+    } finally {
+      batch.mockRestore();
+    }
+  });
+
+  test("跨文档、不同签名、失败和无法区分的请求不补凭据，仍能下载公开清单", async () => {
+    const { start, body, downloadResources } = await setup();
+    start("previous", { ...frame, documentId: "previous" })();
+    start("different", frame, target.replace("cb=1", "cb=2"))();
+    expect(body().headers).toBeUndefined();
+    start("failed")(403);
+    expect(body().headers).toBeUndefined();
+    const old = start("old");
+    start("overlap")();
+    old();
+    const resource = body();
+    expect(resource.headers).toBeUndefined();
+    await downloadResources(tabId, [resource.id], "local");
+    expect(dispatched[0]).toMatchObject({ url: target, hlsHint: true, cookies: "" });
+    expect(dispatched[0].headers?.Authorization).toBeUndefined();
+  });
+
+  test("正文先到时补齐同帧请求，复用地址的新文档不能继承旧凭据", async () => {
+    const { start, body, downloadResources } = await setup();
+    const respond = start("A");
+    const resource = body();
+    expect(resource.headers).toBeUndefined();
+    respond();
+    expect(resource.headers?.Authorization).toBe("Bearer A");
+    const version = tabState.getTabVersion(tabId);
+    start("A")();
+    expect(tabState.getTabVersion(tabId)).toBe(version);
+    const current = body({ ...frame, documentId: "next" });
+    await downloadResources(tabId, [current.id], "local");
+    expect(dispatched[0].cookies).toBe("");
+    expect(dispatched[0].headers?.Authorization).toBeUndefined();
+  });
+
+  test("同地址取消认证后不复用旧 Cookie 和签名，迟到的旧响应不能回滚", async () => {
+    const { start, body } = await setup();
+    start("A")();
+    const resource = body();
+    const late = start("B");
+    start("overlap")();
+    late();
+    expect(resource.headers?.["X-Playback"]).toBe("A");
+    start("")();
+    expect(resource.headers).toBeUndefined();
+    expect(resource.cookies).toBe("");
+    expect(resource.contextUnknown).toBe(false);
+  });
+});
+
+test("无后缀 HLS 的自动档、指定画质和资源行均保留签名、类型和本机目标", async () => {
+  const { downloadCandidate, downloadResources } = await import("./downloads");
+  const { buildTabView } = await import("./tab-view");
+  const { allRows } = await import("./view-model");
+  const tab = 18201;
+  const page = "https://site.example/watch";
+  const master = "https://cdn.example/encfile?sign=a%2Fb";
+  const hd = "https://cdn.example/play?sign=hd";
+  const sd = "https://cdn.example/play?sign=sd";
+  const settings = await getCachedSettings();
+  settings.enableFluxdownProtocol = true;
+  const { browser } = await import("wxt/browser");
+  const navigate = spyOn(browser.tabs, "create").mockResolvedValue({} as Browser.tabs.Tab);
+  const cookies = spyOn(browser.cookies, "getAll").mockImplementation(async ({ url }) =>
+    url === hd ? [{ name: "session", value: "hd-only" } as Browser.cookies.Cookie] : []);
+  tabState.syncTabPageUrl(tab, page, "document");
+  try {
+    tabState.ingestResources(tab, page, [{
+      url: master, type: "video", mimeType: "application/octet-stream", size: 20487, detectedBy: "webRequest",
+    }], { auth: { cookies: "session=test" } });
+    tabState.addHlsPlaylist(tab, master, {
+      children: [hd, sd], segmentDirs: [],
+      variants: [{ url: hd, height: 1080 }, { url: sd, height: 720 }],
+    }, page);
+    const [row] = allRows(await buildTabView(tab, { withHandoff: false }));
+    const { id, variants } = row.candidate;
+    await downloadCandidate(tab, id, variants[0].id, undefined);
+    await downloadCandidate(tab, id, variants[1].id, undefined);
+    await downloadResources(tab, [tabState.getResources(tab)[0].id], undefined);
+    expect(navigate).not.toHaveBeenCalled();
+    expect(dispatched.map((request) => request.url)).toEqual([master, hd, master]);
+    for (const request of dispatched) {
+      expect(request).toMatchObject({ hlsHint: true, fileSize: -1, mimeType: "application/vnd.apple.mpegurl" });
+    }
+    expect(dispatched.map((request) => request.cookies)).toEqual(["session=test", "session=hd-only", "session=test"]);
+    expect(cookies).toHaveBeenCalledWith({ url: hd, storeId: "test-store" });
+    expect(sendDownloadRequest.mock.calls.map(([, channel]) => channel)).toEqual(["local", "local", "local"]);
+    await downloadCandidate(tab, id, variants[2].id, "remote");
+    expect(sendDownloadRequest.mock.calls.at(-1)?.[1]).toBe("remote");
+    expect(dispatched.at(-1)).toMatchObject({ url: sd, hlsHint: true, cookies: "" });
+  } finally {
+    cookies.mockRestore();
+    navigate.mockRestore();
+    tabState.removeTab(tab);
+  }
+});
+
+test("Android 单条和批量交接只标记明确选择的 HLS 媒体", async () => {
+  const { androidSendDownloadRequest, androidSendBatchDownloadRequest } = await import("./android-handoff");
+  const { browser } = await import("wxt/browser");
+  const navigate = spyOn(browser.scripting, "executeScript");
+  const media = {
+    url: "https://cdn.example/play?sign=a%2Fb", filename: "clip.mp4", hlsHint: true,
+    saveDir: "/media/剧集", routingHints: { contextUnknown: true },
+  };
+  const file = { url: "https://cdn.example/export", filename: "stations.m3u", mimeType: "audio/x-mpegurl" };
+  try {
+    expect((await androidSendDownloadRequest(media)).success).toBe(true);
+    expect((await androidSendBatchDownloadRequest([file, media])).success).toBe(true);
+    const intents = navigate.mock.calls.map(([call]) => call.args?.[0] as string);
+    expect(intents[0]).toContain("intent://cdn.example/play?sign=a%2Fb#Intent;");
+    expect(intents[0]).toContain(";S.com.fluxdown.extra.HLS_HINT=1;");
+    expect(intents[0]).toContain(`;S.com.fluxdown.extra.SAVE_DIR=${encodeURIComponent(media.saveDir)};`);
+    expect(intents[0]).toContain(`;S.com.fluxdown.extra.CAPTURE_ROUTING_HINTS=${encodeURIComponent(JSON.stringify(media.routingHints))};`);
+    expect(intents[1]).not.toContain("HLS_HINT");
+    expect(intents[2]).toBe(intents[0]);
+  } finally {
+    navigate.mockRestore();
+  }
+});
+
+test.each([false, true])("本机批量按条目保留 HLS 意图和来源（旧版回退=%s）", async (legacy) => {
+  const mimeType = "audio/x-mpegurl";
+  const browserSource = { pageUrl: "https://radio.example/list", firstUrl: "https://radio.example/file" };
+  const items = [
+    { url: "https://radio.example/export", mimeType, fileSize: 20487, browserSource, nameHints: { linkText: "Stations" } },
+    { url: "https://radio.example/play", mimeType, fileSize: -1, hlsHint: true, routingHints: { contextUnknown: true } },
+  ];
+  nativeDownloadReply = { success: true };
+  nativeBatchReply = legacy ? { success: false, message: "unknown action: batch_download" } : { success: true };
+  try {
+    expect(await nativeMessaging.nmhSendBatchDownloadRequest(items)).toMatchObject({ success: true, acceptedBatchItems: 2 });
+    expect(nmhFrames[0]).toMatchObject({ action: "batch_download", items });
+    const singles = nmhFrames.slice(1);
+    if (legacy) {
+      expect(singles).toEqual(items.map((item) => expect.objectContaining({ action: "download", ...item })));
+      expect(singles[0].hlsHint).toBeUndefined();
+      expect(singles[1].browserSource).toBeUndefined();
+    } else {
+      expect(singles).toHaveLength(0);
+    }
+  } finally {
+    nativeDownloadReply = nativeBatchReply = undefined;
+  }
+});
+
+test("嗅探面板单条和勾选下载保留 M3U 附件，只有确认的媒体按 HLS 发送", async () => {
+  const { installSniff } = await import("./sniff");
+  const { downloadCandidate, downloadResources, downloadSelection } = await import("./downloads");
+  const { buildTabView } = await import("./tab-view");
+  const { allRows } = await import("./view-model");
+  const { parseHlsResponse, normalizeHlsPlaylist } = await import("@/utils/hls-playlist");
+  const tab = 18203;
+  const page = "https://radio.example/list";
+  const url = "https://radio.example/export?id=456";
+  const mimeType = "audio/mpegurl";
+  const file = { url, filename: "stations.m3u", mimeType, fileSize: 4096 };
+  const view = () => buildTabView(tab, { withHandoff: false });
+  const observe = (text: string) => {
+    const playlist = normalizeHlsPlaylist(parseHlsResponse(text, url, mimeType));
+    if (!playlist) throw new Error("missing playlist");
+    tabState.addHlsPlaylist(tab, url, playlist, page);
+  };
+  installSniff();
+  const onMainFrame = addHeadersReceived.mock.calls.at(-2)![0];
+  tabState.syncTabPageUrl(tab, page, "document");
+  try {
+    // 页面钩子先上报宽松解析出的关联信息，文件名和原始 MIME 随后由响应头补齐。
+    observe("#EXTM3U\n#EXTINF:-1,Station\nhttps://radio.example/live\n");
+    onMainFrame({
+      tabId: tab, url, type: "main_frame", frameId: 0, statusCode: 200,
+      responseHeaders: [
+        { name: "Content-Type", value: mimeType },
+        { name: "Content-Length", value: "4096" },
+        { name: "Content-Disposition", value: 'attachment; filename="stations.m3u"' },
+      ],
+    } as Browser.webRequest.OnHeadersReceivedDetails);
+    const panel = await view();
+    expect(allRows(panel)).toHaveLength(0);
+    expect(panel.files).toHaveLength(1);
+    const { resource } = panel.files[0];
+    expect(resource).toMatchObject({ url, filename: file.filename, size: file.fileSize, mimeType });
+    await downloadResources(tab, [resource.id], undefined);
+    expect(dispatched[0]).toMatchObject(file);
+    expect(dispatched[0].hlsHint).toBeUndefined();
+
+    // 勾选同 MIME 的真实媒体和歌单，按面板行分别投递。
+    const media = "https://radio.example/play?sign=a%2Fb";
+    tabState.ingestResources(tab, page, [{ url: media, type: "stream", mimeType, detectedBy: "webRequest" }]);
+    const mixed = await view();
+    const [{ candidate }] = allRows(mixed);
+    await downloadSelection(tab, [{ candidateId: candidate.id, variantId: candidate.variants[0].id }], [mixed.files[0].resource.id]);
+    expect(dispatched).toHaveLength(3);
+    expect(dispatched[1]).toMatchObject({ url: media, fileSize: -1, hlsHint: true });
+    expect(dispatched[2]).toMatchObject(file);
+    expect(dispatched[2].hlsHint).toBeUndefined();
+
+    // 同一请求后续获得明确的 HLS 结构，面板与资源投递一起升级。
+    observe("#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXTINF:6,\n1.ts\n#EXT-X-ENDLIST\n");
+    const updated = await view();
+    expect(updated.files).toHaveLength(0);
+    const row = allRows(updated).find((r) => r.candidate.variants[0].videoUrl === url)!;
+    expect(row.candidate.source).toBe("hls");
+    await downloadCandidate(tab, row.candidate.id, row.candidate.variants[0].id, undefined);
+    await downloadResources(tab, [resource.id], undefined);
+    expect(dispatched).toHaveLength(5);
+    for (const request of dispatched.slice(3)) {
+      expect(request).toMatchObject({ url, fileSize: -1, hlsHint: true, mimeType: "application/vnd.apple.mpegurl" });
+    }
+  } finally {
+    tabState.removeTab(tab);
+  }
+});
+
+test("批量下载里只有 HLS 忽略清单大小，普通 MP4 仍带文件大小", async () => {
+  const { downloadResources } = await import("./downloads");
+  const tab = 18202;
+  const page = "https://site.example/watch";
+  const playlist = "https://cdn.example/encfile?sign=a%2Fb";
+  const attachment = "https://radio.example/export?id=456";
+  const video = "https://cdn.example/clip.mp4";
+  const batch = spyOn(dispatch, "sendBatchDownloadRequest").mockResolvedValue({ success: true, channel: "local" });
+  const settings = await getCachedSettings();
+  settings.enableFluxdownProtocol = true;
+  tabState.syncTabPageUrl(tab, page, "document");
+  try {
+    tabState.ingestResources(tab, page, [
+      { url: playlist, type: "stream", mimeType: "audio/mpegurl", size: 20487, detectedBy: "webRequest" },
+      { url: attachment, type: "stream", mimeType: "audio/mpegurl", size: 4096, detectedBy: "webRequest",
+        filename: "stations.m3u", isAttachment: true },
+      { url: video, type: "video", mimeType: "video/mp4", size: 9_000_000, detectedBy: "webRequest" },
+    ]);
+    await downloadResources(tab, tabState.getResources(tab).map((r) => r.id), undefined);
+    expect(batch).toHaveBeenCalledTimes(1);
+    const [items, target] = batch.mock.calls[0];
+    expect(target).toBe("local");
+    expect(items.find((item) => item.url === playlist)).toMatchObject({ hlsHint: true, mimeType: "application/vnd.apple.mpegurl", fileSize: -1 });
+    const file = items.find((item) => item.url === attachment);
+    expect(file).toMatchObject({ filename: "stations.m3u", fileSize: 4096 });
+    expect(file?.hlsHint).toBeUndefined();
+    expect(items.find((item) => item.url === video)).toMatchObject({ mimeType: "video/mp4", fileSize: 9_000_000 });
+  } finally {
+    batch.mockRestore();
+    tabState.removeTab(tab);
+  }
+});
+
 test("candidate, single resource, and page handoff preserve uncertain delivery", async () => {
   const { downloadCandidate, downloadResources, handoffPage } = await import("./downloads");
   const { getResources, ingestResources, removeTab, syncTabPageUrl } = await import("./tab-state");
@@ -1405,49 +1857,74 @@ test("only a manual send synthesizes a User-Agent; an observed one is preserved"
   ]);
 });
 
-test("request header cache prefers the exact URL and restricts cross-origin fallback", async () => {
-  const cacheHeaders = (key: string, token: string) =>
-    requestHeaderCache.set(key, {
-      cookies: `session=${token}`,
-      headers: {
-        Authorization: `Bearer ${token}`,
-        Cookie: `session=${token}`,
-        "Proxy-Authorization": `Basic ${token}`,
-        "X-Session": token,
-        Referer: `https://oa.example.com/${token}`,
-        Origin: "https://oa.example.com",
-        "aCcEpT": `application/${token}`,
-        "Accept-Language": "en",
-        "Sec-Fetch-Mode": "navigate",
-        "Sec-Fetch-Custom": token,
-      },
-      ts: Date.now(),
-      navigationPreload: false,
-    });
-  const sameOrigin = "https://oa.example.com:443/start";
-  const otherOrigin = "https://oa.example.com:8443/start";
-  cacheHeaders(sameOrigin, "same");
-  cacheHeaders(otherOrigin, "other");
-
-  await sendToFluxDown({ url, originalUrl: otherOrigin });
-  await sendToFluxDown({ url, originalUrl: sameOrigin });
-  cacheHeaders(url, "final");
-  cacheHeaders(sameOrigin, "same");
-  await sendToFluxDown({ url, originalUrl: sameOrigin });
-
-  expect(dispatched[0].cookies).toBe("");
-  expect(dispatched[0].headers).toEqual({
-    aCcEpT: "application/other",
-    "Accept-Language": "en",
-    "Sec-Fetch-Mode": "navigate",
-    "User-Agent": navigator.userAgent,
+test("a fresh manual URL never takes credentials from an unrelated transaction for the exact URL", async () => {
+  const { onSendHeaders } = listenForRequests();
+  onSendHeaders({ url, requestId: "unrelated", method: "GET", type: "media", tabId: 22,
+    frameId: 0, parentFrameId: -1, timeStamp: 0,
+    requestHeaders: [{ name: "Cookie", value: "session=private" }, { name: "Authorization", value: "Bearer private" }],
   });
-  expect(dispatched[1].cookies).toBe("session=same");
-  expect(dispatched[1].headers?.Authorization).toBe("Bearer same");
-  expect(dispatched[1].headers?.["X-Session"]).toBe("same");
-  expect(dispatched[2].cookies).toBe("session=final");
-  expect(dispatched[2].headers?.Authorization).toBe("Bearer final");
-  expect(dispatched[2].headers?.aCcEpT).toBe("application/final");
+  await sendToFluxDown({ url, tabId: 11 });
+  expect(dispatched[0].cookies).toBe("");
+  expect(dispatched[0].headers).toEqual({ "User-Agent": navigator.userAgent });
+});
+
+test("a manual batch ignores another tab's POST and keeps a timed-out cookie lookup local", async () => {
+  // Both modules must load after the browser fixture is installed.
+  const { browser } = await import("wxt/browser");
+  const { downloadManualUrls } = await import("./downloads");
+  const { onBeforeRequest, onSendHeaders } = listenForRequests();
+  const post = { url, requestId: "another-tab", method: "POST", type: "main_frame", tabId: 22,
+    frameId: 0, parentFrameId: -1, timeStamp: 0 } as const;
+  onBeforeRequest({ ...post, requestBody: { formData: { private: ["other-tab"] } } });
+  onSendHeaders({ ...post, requestHeaders: [{ name: "Authorization", value: "Bearer private" }] });
+  const late = Promise.withResolvers<Browser.cookies.Cookie[]>();
+  const cookies = spyOn(browser.cookies, "getAll").mockReturnValueOnce(late.promise).mockResolvedValueOnce([]);
+  const batch = spyOn(dispatch, "sendBatchDownloadRequest").mockResolvedValue({ success: true, channel: "local" });
+  vi.useFakeTimers();
+  try {
+    const result = downloadManualUrls([url, `${url}&public`], "https://oa.example.com/page", 11);
+    await flushBrowserEvents();
+    expect(cookies).toHaveBeenCalledWith({ url, storeId: "test-store" });
+    vi.advanceTimersByTime(501);
+    expect(await result).toMatchObject({ success: true });
+    const [first, second] = batch.mock.calls[0][0];
+    expect(first).toMatchObject({ url, cookies: "", routingHints: { contextUnknown: true } });
+    expect(first.headers).toEqual({ "User-Agent": navigator.userAgent });
+    expect(first.method).toBeUndefined();
+    expect(first.body).toBeUndefined();
+    expect(second.routingHints?.contextUnknown).toBeUndefined();
+    expect(requestRecordCache.getForRequest(url, post.requestId)).toMatchObject({ method: "POST", hasBody: true });
+  } finally {
+    late.resolve([]);
+    batch.mockRestore();
+    cookies.mockRestore();
+  }
+});
+
+test("a manual multi-chunk selection reports all outcomes for 1002 links", async () => {
+  // Load both modules after installing the browser fixture.
+  const { downloadManualUrls } = await import("./downloads");
+  const { t } = await import("@/utils/i18n");
+  const links = Array.from({ length: 1002 }, (_, i) => `${url}&manual=${i}`);
+  const batch = spyOn(dispatch, "sendBatchDownloadRequest")
+    .mockResolvedValueOnce({
+      success: true, channel: "local",
+      data: { failedCount: 1, uncertainCount: 1, pendingCount: 998 },
+    })
+    .mockResolvedValueOnce({ success: false, channel: "local", message: "queue_full" });
+  try {
+    expect(await downloadManualUrls(links, undefined, 11, "local")).toMatchObject({
+      success: false, message: expect.stringContaining("queue_full"), deliveryUncertain: true,
+      failedCount: 3, uncertainCount: 1, pendingCount: 998,
+      warning: `${t("notify.deliveryReport", { failed: "3", uncertain: "1" })} ${t("notify.deliveryPending", { count: "998" })}`,
+    });
+    expect(batch.mock.calls.map(([items, target]) => [items.map(({ url }) => url), target])).toEqual([
+      [links.slice(0, 1000), "local"],
+      [links.slice(1000), "local"],
+    ]);
+  } finally {
+    batch.mockRestore();
+  }
 });
 
 test("a POST-to-GET redirect can be taken over using only the final request's own headers", async () => {
@@ -1476,19 +1953,315 @@ test("a POST-to-GET redirect can be taken over using only the final request's ow
   expect(dispatched[0].body).toBeUndefined();
 });
 
-test("an empty exact cache record still wins, and an invalid or non-HTTP(S) hop cannot supply fallback", () => {
-  const source = "https://source.example/start";
-  const entry = { cookies: "", headers: { Accept: "application/octet-stream" }, ts: Date.now(), navigationPreload: false };
-  const empty = { cookies: undefined, headers: undefined };
-  requestHeaderCache.set(source, entry);
-  requestHeaderCache.set(url, { ...entry, headers: {} });
-  expect(extractAuthFromCache(url, source)).toEqual(empty);
-
-  requestHeaderCache.delete(url);
-  expect(extractAuthFromCache(url, source)).toEqual({ ...empty, headers: entry.headers });
-  expect(extractAuthFromCache(`blob:${url}`, source)).toEqual(empty);
-  for (const unsupported of [`blob:${url}`, "not-a-url"]) {
-    requestHeaderCache.set(unsupported, entry);
-    expect(extractAuthFromCache(url, unsupported)).toEqual(empty);
+test("request header cache prefers the exact URL and restricts cross-origin fallback", () => {
+  const { onSendHeaders } = listenForRequests();
+  const sameOrigin = "https://oa.example.com/start";
+  const otherOrigin = "https://oa.example.com:8443/start";
+  const event = { method: "GET", type: "xmlhttprequest", tabId: 11,
+    frameId: 0, parentFrameId: -1, timeStamp: 0 } as const;
+  for (const [requestId, location, token] of [
+    ["same", sameOrigin, "same"],
+    ["other", otherOrigin, "other"],
+    ["other", url, "final"],
+  ] as const) {
+    onSendHeaders({ ...event, url: location, requestId, requestHeaders: [
+      { name: "Cookie", value: `session=${token}` }, { name: "Authorization", value: `Bearer ${token}` },
+    ] });
   }
+  expect(extractAuthFromCache("same", url)).toMatchObject({ contextUnknown: true, cookies: undefined });
+  expect(extractAuthFromCache("other", otherOrigin)).toMatchObject({ contextUnknown: true, headers: undefined });
+  expect(extractAuthFromCache("other", url)).toMatchObject({
+    contextUnknown: false, cookies: "session=final", headers: { Authorization: "Bearer final" },
+  });
+});
+
+test("an empty exact cache record still wins, and an invalid or non-HTTP(S) hop cannot supply fallback", () => {
+  const { onSendHeaders } = listenForRequests();
+  const event = { method: "GET", type: "xmlhttprequest", tabId: 11,
+    frameId: 0, parentFrameId: -1, timeStamp: 0 } as const;
+  for (const source of [`blob:${url}`, "not-a-url"]) {
+    onSendHeaders({ ...event, url: source, requestId: "redirect", requestHeaders: [{ name: "Authorization", value: "Bearer old" }] });
+    onSendHeaders({ ...event, url, requestId: "redirect", requestHeaders: [] });
+    expect(extractAuthFromCache("redirect", url)).toEqual({ cookies: "", headers: undefined, contextUnknown: false });
+    expect(extractAuthFromCache("redirect", source)).toMatchObject({ contextUnknown: true, headers: undefined });
+  }
+});
+
+test("sniffing reads only the headers for the exact request and URL", () => {
+  const { onSendHeaders } = listenForRequests();
+  const event = { url, method: "GET", type: "media", tabId: 11,
+    frameId: 0, parentFrameId: -1, timeStamp: 0 } as const;
+  onSendHeaders({ ...event, requestId: "empty", requestHeaders: [] });
+  onSendHeaders({ ...event, requestId: "other", requestHeaders: [{ name: "Cookie", value: "session=other" }] });
+  expect(extractAuthFromCache("empty", url)).toEqual({ cookies: "", headers: undefined, contextUnknown: false });
+  expect(extractAuthFromCache("other", `https://other.example/${url}`)).toMatchObject({
+    cookies: undefined, headers: undefined, contextUnknown: true,
+  });
+  expect(extractAuthFromCache("other", url).cookies).toBe("session=other");
+});
+
+test("URL-only protocol drops only the page referrer and UA that were synthesized", () => {
+  const referrer = "https://oa.example.com/page";
+  const request = { url, ...manualReplayContext(url, referrer, {}, true) };
+  expect(canUseLegacyProtocol(request)).toBe(true);
+  expect(canUseLegacyProtocol({ ...request, ...manualReplayContext(url, referrer, {}, false) })).toBe(false);
+  expect(canUseLegacyProtocol({ ...request, ...manualReplayContext(url, referrer, { "user-agent": navigator.userAgent }, true) })).toBe(false);
+  expect(canUseLegacyProtocol({ ...request, saveDir: "/explicit" })).toBe(false);
+  expect(canUseLegacyProtocol({ ...request, fileSize: -1 })).toBe(false);
+  expect(canUseLegacyProtocol({ ...request, method: "POST" })).toBe(false);
+});
+
+test("an unverified context is delivered locally by default without discarding available metadata", async () => {
+  const settings = await getCachedSettings();
+  settings.remoteMode = "always";
+  const remote = spyOn(globalThis, "fetch").mockResolvedValueOnce(Response.json({ success: true }));
+  const { browser } = await import("wxt/browser");
+  const cookies = spyOn(browser.cookies, "getAll").mockRejectedValueOnce(new Error("withheld"));
+  const referrer = "https://oa.example.com/page";
+  try {
+    const input = { url, referrer, pageReferrer: true, tabId: 11, storedHeaders: { "user-agent": "site UA" } };
+    await sendToFluxDown(input);
+    expect(cookies).toHaveBeenCalledWith({ url, storeId: "test-store" });
+    expect(dispatched[0]).toMatchObject({
+      referrer, headers: { "user-agent": "site UA" },
+      routingHints: { pageReferrer: true, contextUnknown: true },
+    });
+    nativeDownloadReply = { message: "app_not_reached" };
+    expect(await sendViaLiveRoutes(dispatched[0])).toMatchObject({ success: false, channel: "local" });
+    expect(remote).not.toHaveBeenCalled();
+    expect(await sendViaLiveRoutes(dispatched[0], "remote")).toMatchObject({ success: true, channel: "remote" });
+    expect(JSON.parse(String(remote.mock.calls[0]?.[1]?.body))).toMatchObject({
+      referrer, headers: { "user-agent": "site UA" }, routingHints: { contextUnknown: true },
+    });
+  } finally {
+    nativeDownloadReply = undefined;
+    cookies.mockRestore();
+    remote.mockRestore();
+  }
+});
+
+test("restored observed resources keep cookie provenance in single and batch remote sends", async () => {
+  const { browser } = await import("wxt/browser");
+  const { downloadResources } = await import("./downloads");
+  const pageUrl = "https://files.example.com/gallery";
+  const bareUrl = `${pageUrl}/public.zip`;
+  const privateUrl = `${pageUrl}/private.zip`;
+  const tabId = 21855;
+  const session = storage.session = createStorageArea();
+  const key = `fluxdown_tab_${tabId}`;
+  const query = spyOn(browser.tabs, "query").mockResolvedValueOnce([{ id: tabId, url: pageUrl } as Browser.tabs.Tab]);
+  const cookieStores = spyOn(browser.cookies, "getAllCookieStores")
+    .mockResolvedValue([{ id: "live-store", tabIds: [tabId] }]);
+  const cookies = spyOn(browser.cookies, "getAll")
+    .mockResolvedValue([{ name: "session", value: "replacement" } as Browser.cookies.Cookie]);
+  const batch = spyOn(dispatch, "sendBatchDownloadRequest").mockResolvedValue({ success: true, channel: "remote" });
+  vi.useFakeTimers();
+  try {
+    tabState.syncTabPageUrl(tabId, pageUrl, "tab");
+    for (const [target, captured] of [[bareUrl, ""], [privateUrl, "session=do-not-persist"]]) {
+      tabState.ingestResources(tabId, pageUrl, [{
+        url: target, type: "archive", detectedBy: "webRequest", isAttachment: true,
+      }], { auth: { cookies: captured, contextUnknown: false } });
+    }
+    vi.advanceTimersByTime(1_000);
+    await flushBrowserEvents();
+
+    const saved = session.data[key] as PersistedTab;
+    expect(saved.resources.find((item) => item.url === bareUrl)?.cookies).toBe("");
+    expect(saved.resources.find((item) => item.url === privateUrl)).toMatchObject({ contextUnknown: true });
+    expect(JSON.stringify(saved)).not.toContain("do-not-persist");
+    tabState.removeTab(tabId);
+    await session.set({ [key]: saved });
+    await tabState.restoreTabState();
+
+    const resources = tabState.getResources(tabId);
+    for (const item of resources) await downloadResources(tabId, [item.id], "remote");
+    await downloadResources(tabId, resources.map((item) => item.id), "remote");
+    expect(cookieStores).not.toHaveBeenCalled();
+    expect(cookies).not.toHaveBeenCalled();
+    for (const requests of [dispatched, batch.mock.calls[0]![0]]) {
+      expect(requests.find((request) => request.url === bareUrl)?.cookies).toBe("");
+      expect(requests.find((request) => request.url === bareUrl)?.routingHints?.contextUnknown).toBeUndefined();
+      expect(requests.find((request) => request.url === privateUrl)).toMatchObject({
+        cookies: "", routingHints: { contextUnknown: true },
+      });
+    }
+  } finally {
+    tabState.removeTab(tabId);
+    storage.session = undefined;
+    batch.mockRestore();
+    cookies.mockRestore();
+    cookieStores.mockRestore();
+    query.mockRestore();
+  }
+});
+
+test("a settled capture receipt stays pollable without telling the user to wait", async () => {
+  const data = { transactionIds: ["settled-confirmation"], dispatchedCount: 1, pendingCount: 0 };
+  response = { success: true, channel: "remote", data };
+  const result = await sendToFluxDown({ url, capturedRequest: capturedGet("settled") });
+  expect(result.data).toEqual(data);
+  expect(result.warning).toBeUndefined();
+});
+
+test("acknowledged dispatch issues and deferred confirmations remain handled", async () => {
+  for (const [data, uncertain] of [
+    [{ dispatchedCount: 0, uncertainCount: 1 }, true],
+    [{ transactionIds: ["pending-confirmation"], pendingCount: 1 }, undefined],
+    [{ transactionIds: ["legacy-pending-confirmation"] }, undefined],
+  ] as const) {
+    response = { success: true, channel: "local", data };
+    const result = await sendToFluxDown({ url, capturedRequest: capturedGet("public") });
+    expect(result).toMatchObject({ success: true, data, warning: expect.any(String) });
+    expect(result.deliveryUncertain).toBe(uncertain);
+    await fallbackAfterSendFailure(result);
+  }
+  expect(browserDownload).not.toHaveBeenCalled();
+});
+
+for (const [action, send] of [
+  ["task_op", (taskId: string) => nativeMessaging.nmhTaskOp("remove", taskId)],
+  ["open_file", nativeMessaging.nmhOpenFile],
+  ["reveal_file", nativeMessaging.nmhRevealFile],
+] as const) {
+  test(`${action} reconnects once after explicit non-delivery`, async () => {
+    const notSent = { success: false, message: "native_request_not_delivered" };
+    nativeTaskReplies.push(notSent, { success: true });
+    expect((await send("task-1")).success).toBe(true);
+    expect(nativeTaskPosts.map(({ action, taskId, op }) => ({ action, taskId, op }))).toEqual([
+      { action, taskId: "task-1", op: action === "task_op" ? "remove" : undefined },
+      { action, taskId: "task-1", op: action === "task_op" ? "remove" : undefined },
+    ]);
+    expect(nativeTaskPosts[0].connection).not.toBe(nativeTaskPosts[1].connection);
+
+    nativeTaskPosts.length = 0;
+    nativeTaskReplies.push(notSent, notSent);
+    expect(await send("task-2")).toMatchObject({ ...notSent, deliveryNotSent: true });
+    expect(nativeTaskPosts.map(({ taskId }) => taskId)).toEqual(["task-2", "task-2"]);
+  });
+
+  test(`${action} is not replayed after an uncertain or ambiguous failure`, async () => {
+    for (const message of ["native_delivery_uncertain", "app_not_running", "timeout"]) {
+      nativeTaskPosts.length = 0;
+      nativeTaskReplies.push({ success: false, message });
+      const result = await send("task-1");
+      expect(result).toMatchObject({ success: false, message });
+      if (message === "native_delivery_uncertain") expect(result.deliveryUncertain).toBe(true);
+      expect(nativeTaskPosts.map(({ taskId }) => taskId)).toEqual(["task-1"]);
+    }
+  });
+}
+
+test("remote fan-out preserves save directories and original receipt positions on an ambiguous partial batch", async () => {
+  const items = [
+    { url: `${url}&first`, saveDir: "/target/first" },
+    { url: `${url}&second`, routingHints: { contextUnknown: true } },
+    { url: `${url}&third`, saveDir: "/target/third" },
+  ];
+  const bodies: unknown[] = [];
+  const remote = spyOn(globalThis, "fetch").mockImplementation(async (target, init) => {
+    expect(target).toBe(`${remoteUrl}/download`);
+    const body = JSON.parse(String(init?.body));
+    bodies.push(body);
+    if (body.url === items[0].url) return Response.json({ success: true, data: { dispatchedCount: 1 } });
+    if (body.url === items[1].url) {
+      return Response.json({ success: true, data: { transactionIds: ["pending"], pendingCount: 1 } });
+    }
+    throw new Error("receipt lost");
+  });
+  try {
+    expect(await dispatch.sendBatchDownloadRequest(items, { remoteUrl, remoteToken })).toMatchObject({
+      success: true, deliveryUncertain: true,
+      data: { transactionIds: [null, "pending", null], dispatchedCount: 1, pendingCount: 1, uncertainCount: 1 },
+    });
+    expect(bodies).toEqual(items);
+  } finally {
+    remote.mockRestore();
+  }
+});
+
+describe("sendToFluxDown optional browser naming hints", () => {
+  test("offers the captured names separately from the server filename", async () => {
+    const filename = "official-2026-12.pdf";
+    const nameHints = { linkText: "December Notice", pageTitle: "Announcements" };
+    await sendToFluxDown({ url, filename, nameHints, origin: "intercept" });
+    expect(dispatched[0]).toMatchObject({ filename, nameHints });
+  });
+
+  test("omits naming hints when there is no verified browser click", async () => {
+    await sendToFluxDown({ url, filename: "official.pdf", origin: "intercept" });
+    expect(dispatched[0]).not.toHaveProperty("nameHints");
+  });
+
+  test("does not add naming hints to manual and plugin deliveries", async () => {
+    await sendToFluxDown({ url, nameHints: { linkText: "December Notice" } });
+    expect(dispatched[0]).not.toHaveProperty("nameHints");
+  });
+});
+
+describe("browser download provenance transport", () => {
+  test("sends the same browser evidence to local NMH and remote HTTP without replaying first-hop credentials", async () => {
+    const at = Date.now();
+    const capture = new BrowserDownloadSourceCapture(() => at);
+    const firstUrl = "https://origin.example.test/export";
+    const pageUrl = "https://origin.example.test/reports/2026";
+    const referrer = "https://origin.example.test/";
+    const first = { requestId: "export", tabId: 1, url: firstUrl };
+    const final = { ...first, url };
+    capture.beginRequest({ ...first, type: "main_frame", frameId: 0, originUrl: pageUrl });
+    capture.observeRedirect(first, url);
+    capture.observeResponse(final);
+    const source = capture.takeDownload(firstUrl, url, referrer, new Date(at).toISOString());
+
+    requestRecordCache.record("first-hop", firstUrl, "POST", true, at);
+    const capturedRequest = capturedGet("final-hop", { Referer: referrer });
+    requestHeaderCache.set(firstUrl, {
+      cookies: "token=first-hop",
+      headers: { Authorization: "Bearer first-hop" },
+      ts: at,
+      navigationPreload: false,
+    });
+
+    const browserSource = { pageUrl, firstUrl };
+    const nameHints = { linkText: "Reports" };
+    const expected = { url, referrer, browserSource, nameHints, cookies: "" };
+    const cfg = { remoteUrl: "https://fluxdown.example.test", remoteToken: "test-token" };
+    const fetchCall = spyOn(globalThis, "fetch").mockImplementation(async () => Response.json({ success: true }));
+    try {
+      await sendToFluxDown({ url, referrer, browserSource: source, nameHints, capturedRequest, origin: "intercept" });
+      const request = dispatched[0];
+
+      nativeDownloadReply = { success: true };
+      nativeBatchReply = { success: true };
+      expect(await nativeMessaging.nmhSendDownloadRequest(request)).toMatchObject({ success: true });
+      expect(nmhFrames[0]).toMatchObject({ action: "download", ...expected });
+      expect(nmhFrames[0]).not.toHaveProperty("headers.Authorization");
+      expect(nmhFrames[0]).not.toHaveProperty("method");
+      expect(nmhFrames[0]).not.toHaveProperty("body");
+
+      expect(await remoteSendDownloadRequest(request, cfg)).toMatchObject({ success: true });
+      const [address, init] = fetchCall.mock.calls[0];
+      expect(address).toBe(`${cfg.remoteUrl}/download`);
+      const payload = JSON.parse(String(init?.body));
+      expect(payload).toMatchObject(expected);
+      expect(payload).not.toHaveProperty("method");
+      expect(payload).not.toHaveProperty("body");
+      expect(payload).not.toHaveProperty("headers.Authorization");
+
+      expect(await nativeMessaging.nmhSendBatchDownloadRequest([request, { url: firstUrl }])).toMatchObject({ success: true });
+      expect(nmhFrames[1]).toMatchObject({ action: "batch_download", items: [{ url, browserSource, nameHints }, { url: firstUrl }] });
+      expect((nmhFrames[1].items as object[])[1]).not.toHaveProperty("browserSource");
+    } finally {
+      fetchCall.mockRestore();
+      nativeDownloadReply = nativeBatchReply = undefined;
+      requestHeaderCache.delete(firstUrl);
+    }
+  });
+
+  test("omits provenance when capture did not verify a source and for non-capture sends", async () => {
+    await sendToFluxDown({ url, referrer: "https://another.test/", origin: "intercept" });
+    await sendToFluxDown({ url, browserSource: { pageUrl: "https://another.test/" } });
+    expect(dispatched[0]).not.toHaveProperty("browserSource");
+    expect(dispatched[1]).not.toHaveProperty("browserSource");
+  });
 });

@@ -35,10 +35,12 @@ final class AppContainer {
     /// 当前会话；本机尚未打开或打开失败时是 `UnavailableSession`（命令抛 `HostError`）。
     @ObservationIgnored private(set) var session: any HostSession
 
+    /// Distinguishes replacements, including a reconnect to the same host ID. Zero is the startup placeholder.
+    private(set) var sessionGeneration: UInt64 = 0
+
     @ObservationIgnored private let hostRepo = HostRepo()
     @ObservationIgnored private let localRef: HostRef
     @ObservationIgnored private var switchQueue: Task<Void, Never>?
-    @ObservationIgnored private var localSaveDirRepair: Task<Void, Never>?
     @ObservationIgnored private var restoreStarted = false
     @ObservationIgnored private var restoreSuperseded = false
     @ObservationIgnored private var lastRescan: ContinuousClock.Instant?
@@ -98,8 +100,6 @@ final class AppContainer {
         guard !restoreSuperseded else { return }
         let opened = await open(ref)
         await switchQueue?.value
-        // Let the startup local session finish migrating its own configuration before closing it.
-        if !restoreSuperseded, case .success = opened { await localSaveDirRepair?.value }
         guard !restoreSuperseded else {
             if case let .success(session) = opened { session.close() }
             return
@@ -344,35 +344,7 @@ final class AppContainer {
         host = ref
         old.close()
         store.attach(next)
-        localSaveDirRepair?.cancel()
-        localSaveDirRepair = nil
-        if ref.isLocal, !(next is UnavailableSession) {
-            localSaveDirRepair = Task { [weak self] in await self?.repairLocalSaveDir(session: next) }
-        }
-    }
-
-    /// App 更新后沙盒容器路径可能变化：库里的 `default_save_dir` 若指向旧容器的 Documents，改写到当前容器。
-    private func repairLocalSaveDir(session: any HostSession) async {
-        // 新会话的首个快照通常在 attach 后立即到达；最多等 5s。
-        var attempts = 0
-        while store.state.connection != .live, attempts < 50 {
-            attempts += 1
-            do {
-                try await Task.sleep(for: .milliseconds(100))
-            } catch {
-                return
-            }
-        }
-        let state = store.state
-        guard !Task.isCancelled, self.session === session, state.connection == .live,
-              let saved = state.config["default_save_dir"], !saved.isEmpty else { return }
-        let current = LocalPaths.rebased(saved)
-        guard current != saved else { return }
-        do throws(HostError) {
-            try await session.patchConfig(expectedRevision: state.configRevision, values: ["default_save_dir": current])
-        } catch {
-            log.warning("repair default_save_dir failed: \(error.description, privacy: .public)")
-        }
+        sessionGeneration += 1
     }
 
     private static func awaitFirstSnapshot(_ probe: any HostSession) async throws(HostError) -> HostSnapshot {
@@ -423,6 +395,7 @@ nonisolated final class UnavailableSession: HostSession {
 
     func categorySaveDir(fileName: String, url: String) -> String? { nil }
     func createTask(_ request: CreateTaskRequest) async throws(HostError) -> String { throw error }
+    func redownloadTask(_ taskId: String, request: CreateTaskRequest) async throws(HostError) -> String { throw error }
     func pause(_ taskId: String) async throws(HostError) { throw error }
     func resume(_ taskId: String) async throws(HostError) { throw error }
     func delete(_ taskId: String, deleteFiles: Bool) async throws(HostError) { throw error }

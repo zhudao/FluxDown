@@ -531,6 +531,9 @@ pub struct RemoteTaskDto {
     /// 云端对未指定文件名的任务回 `null`，按空串处理。
     #[serde(default, deserialize_with = "null_as_default")]
     pub file_name: String,
+    /// Optional fallback separate from the legacy explicit `file_name`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_name_hint: Option<String>,
     #[serde(default)]
     pub status: RemoteTaskStatus,
     pub total_bytes: Option<i64>,
@@ -566,6 +569,9 @@ pub struct RemoteDispatchParams {
     /// 空 / 省略 = 由目标设备按 URL 推断。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_name: Option<String>,
+    /// Omitted or false means an explicitly provided `file_name`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub name_is_hint: bool,
     /// 目标设备上的保存目录；省略 = 目标设备的默认下载目录。必须符合目标设备的路径风格。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_dir: Option<String>,
@@ -1338,6 +1344,9 @@ pub struct LinkDispatchParams {
     pub url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_name: Option<String>,
+    /// Omitted or false means an explicitly provided `file_name`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub name_is_hint: bool,
     /// 目标设备上的保存目录；省略 = 目标设备默认下载目录。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_dir: Option<String>,
@@ -1429,6 +1438,8 @@ pub struct PendingCaptureDto {
     pub url: String,
     #[serde(default)]
     pub file_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_hints: Option<crate::daemon::CaptureNameHints>,
     pub created_at_unix_ms: i64,
     /// 捕获方声明的文件大小（字节，0 = 未知）。
     #[serde(default)]
@@ -1436,18 +1447,35 @@ pub struct PendingCaptureDto {
     /// 来源页面。
     #[serde(default)]
     pub referrer: String,
-    /// 捕获方指定的保存目录（空 = 未指定）。
+    /// 确认表单的目录预填，可能来自捕获方或自动分类。
     #[serde(default)]
     pub save_dir: String,
+    /// 目录由捕获方指定，而不是自动分类预填。
+    #[serde(default, skip_serializing_if = "crate::daemon::is_false")]
+    pub save_dir_explicit: bool,
     /// 是否携带浏览器 Cookie。
     #[serde(default)]
     pub has_cookies: bool,
     /// 携带的请求头名（不含值）。
     #[serde(default)]
     pub header_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_error: Option<String>,
+    /// The captured request is an unadorned GET. An older agent may omit this
+    /// summary; absent evidence does not establish equivalence to a link probe.
+    #[serde(default, skip_serializing_if = "crate::daemon::is_false")]
+    pub plain_get: bool,
 }
 
 impl PendingCaptureDto {
+    /// A definite rejection leaves this transaction available for correction.
+    #[must_use]
+    pub fn retains_after_rejection(&self) -> bool {
+        self.suggested_target.is_some() || self.routing_error.is_some() || self.save_dir_explicit
+    }
+
     /// 浏览器请求已带 `Authorization` 头（HTTP 认证沿用浏览器原值）。
     #[must_use]
     pub fn has_authorization(&self) -> bool {
@@ -1468,9 +1496,15 @@ pub struct CaptureResolveParams {
     /// 回退；`false` = 用户拒绝，记为 `rejected`。确认时忽略。
     #[serde(default, skip_serializing_if = "crate::daemon::is_false")]
     pub failed: bool,
+    /// Confirm the indicated device rule instead of creating on this host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_target: Option<String>,
     /// 即使目录等于捕获表单的预填分类目录，也显式禁用分类路由。
     #[serde(default, skip_serializing_if = "crate::daemon::is_false")]
     pub disable_category_route: bool,
+    /// The user explicitly chose the submitted filename, even if it equals the browser hint.
+    #[serde(default, skip_serializing_if = "crate::daemon::is_false")]
+    pub file_name_explicit: bool,
     /// 确认时官方 UI 表单产出的建任务参数（`None` = 按捕获原请求建任务）。
     ///
     /// agent 以捕获原请求为底合并：`url` / `method` / `body` / `audioUrl` 恒取捕获值；
@@ -2282,6 +2316,7 @@ mod capture_dto_tests {
         assert_eq!(capture.referrer, "");
         assert!(!capture.has_cookies);
         assert!(!capture.has_authorization());
+        assert!(!capture.plain_get);
     }
 
     #[test]

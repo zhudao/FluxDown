@@ -19,6 +19,7 @@ import com.fluxdown.app.service.LocalActivity
 import com.fluxdown.app.diag.AppDiagnostics
 import com.fluxdown.app.service.DownloadServiceController
 import com.fluxdown.bridge.FluxBridge
+import com.fluxdown.app.nav.SheetRoute
 import com.fluxdown.core.format.Format
 import com.fluxdown.core.host.CreateTaskRequest
 import com.fluxdown.core.host.HostErrorCode
@@ -142,6 +143,9 @@ class AppContainer(context: Context) {
     @Volatile
     var session: HostSession = UnavailableSession(HostException(HostErrorCode.Unavailable, message = "host starting"))
         private set
+
+    private val _downloadOrigin = MutableStateFlow<SheetRoute.DownloadOrigin?>(null)
+    internal val downloadOrigin = _downloadOrigin.asStateFlow()
 
     private val _localState = MutableStateFlow(HostState())
 
@@ -334,6 +338,7 @@ class AppContainer(context: Context) {
         AppDiagnostics.event("host session attached (${hostKind(ref)})")
         old.close()
         store.attach(next)
+        _downloadOrigin.value = SheetRoute.DownloadOrigin(ref, next)
         restartLocalMonitor(ref)
     }
 
@@ -492,6 +497,7 @@ private class UnavailableSession(private val error: HostException) : HostSession
     override fun close() = Unit
 
     override suspend fun createTask(request: CreateTaskRequest): String = throw error
+    override suspend fun redownloadTask(taskId: String, request: CreateTaskRequest): String = throw error
     override suspend fun pause(taskId: String): Unit = throw error
     override suspend fun resume(taskId: String): Unit = throw error
     override suspend fun delete(taskId: String, deleteFiles: Boolean): Unit = throw error

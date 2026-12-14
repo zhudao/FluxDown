@@ -18,6 +18,7 @@ pub(crate) enum GroupCountTone {
 #[derive(Clone)]
 pub(crate) struct DownloadStrings {
     pub(crate) task_edit_title: SharedString,
+    pub(crate) create_from_torrent: SharedString,
     pub(crate) category_archive: SharedString,
     pub(crate) category_audio: SharedString,
     pub(crate) category_document: SharedString,
@@ -88,6 +89,7 @@ pub(crate) struct DownloadStrings {
     pub(crate) sidebar_queues: SharedString,
     pub(crate) status_all: SharedString,
     pub(crate) status_completed: SharedString,
+    status_duplicate_download: SharedString,
     pub(crate) status_downloading: SharedString,
     pub(crate) status_error: SharedString,
     pub(crate) task_error_post_only_endpoint: SharedString,
@@ -96,6 +98,9 @@ pub(crate) struct DownloadStrings {
     pub(crate) task_error_browser_handoff_source_missing: SharedString,
     task_error_unexpected_html: SharedString,
     task_error_html_changed: SharedString,
+    task_error_unverified_source: SharedString,
+    task_error_hls_replacement_invalid: SharedString,
+    task_error_hls_replacement_too_large: SharedString,
     pub(crate) status_incomplete: SharedString,
     pub(crate) status_paused: SharedString,
     pub(crate) status_seeding: SharedString,
@@ -216,6 +221,7 @@ pub(crate) struct DownloadStrings {
 impl DownloadStrings {
     pub(crate) fn from_translator(translator: &Translator) -> Self {
         Self {
+            create_from_torrent: shared(translator.text("createFromTorrentAction")),
             category_archive: shared(translator.text(keys::CATEGORY_ARCHIVE)),
             category_audio: shared(translator.text(keys::CATEGORY_AUDIO)),
             category_document: shared(translator.text(keys::CATEGORY_DOCUMENT)),
@@ -295,6 +301,7 @@ impl DownloadStrings {
             sidebar_queues: shared(translator.text(keys::SIDEBAR_QUEUES)),
             status_all: shared(translator.text(keys::TAB_ALL)),
             status_completed: shared(translator.text(keys::STATUS_COMPLETED)),
+            status_duplicate_download: shared(translator.text("statusDuplicateDownload")),
             status_downloading: shared(translator.text(keys::STATUS_DOWNLOADING)),
             status_error: shared(translator.text(keys::STATUS_ERROR)),
             task_error_post_only_endpoint: shared(translator.text("taskErrorPostOnlyEndpoint")),
@@ -305,6 +312,13 @@ impl DownloadStrings {
             ),
             task_error_unexpected_html: shared(translator.text("taskErrorUnexpectedHtml")),
             task_error_html_changed: shared(translator.text("taskErrorHtmlChanged")),
+            task_error_unverified_source: shared(translator.text("taskErrorUnverifiedSource")),
+            task_error_hls_replacement_invalid: shared(
+                translator.text("taskErrorHlsReplacementInvalid"),
+            ),
+            task_error_hls_replacement_too_large: shared(
+                translator.text("taskErrorHlsReplacementTooLarge"),
+            ),
             status_incomplete: shared(translator.text("tabDownloading")),
             status_paused: shared(translator.text(keys::STATUS_PAUSED)),
             status_seeding: shared(translator.text("statusSeeding")),
@@ -558,6 +572,8 @@ impl DownloadStrings {
             } else {
                 self.status_seeding.clone()
             }
+        } else if task.state == crate::model::TaskState::Completed && task.duplicate_download {
+            self.status_duplicate_download.clone()
         } else {
             self.state_label(task.state)
         }
@@ -755,6 +771,10 @@ pub(crate) struct NewDownloadStrings {
     pub(crate) threads_custom: SharedString,
     pub(crate) threads_custom_hint: SharedString,
     pub(crate) rename_placeholder: SharedString,
+    pub(crate) file_name_from_link: SharedString,
+    pub(crate) file_name_from_page_title: SharedString,
+    pub(crate) preflight_duplicate: SharedString,
+    pub(crate) preflight_file_exists: SharedString,
     pub(crate) advanced: SharedString,
     pub(crate) http_auth: SharedString,
     pub(crate) http_auth_desc: SharedString,
@@ -884,6 +904,10 @@ impl NewDownloadStrings {
                 ],
             )),
             rename_placeholder: shared(translator.text("autoDetectFilename")),
+            file_name_from_link: shared(translator.text("downloadNameFromLinkText")),
+            file_name_from_page_title: shared(translator.text("downloadNameFromPageTitle")),
+            preflight_duplicate: shared(translator.text("downloadPreflightDuplicate")),
+            preflight_file_exists: shared(translator.text("downloadPreflightFileExists")),
             advanced: shared(translator.text("taskProxyAdvanced")),
             http_auth: shared(translator.text("taskHttpAuth")),
             http_auth_desc: shared(translator.text("taskHttpAuthDesc")),
@@ -1121,6 +1145,7 @@ pub(crate) fn error_text(
     use fluxdown_protocol::{ApplicationErrorCode, ErrorReason};
     let reason_key = error.reason.and_then(|reason| match reason {
         ErrorReason::TargetDeviceOffline => Some("errReasonTargetDeviceOffline"),
+        ErrorReason::DispatchDeliveryUncertain => Some("dispatchDeliveryUncertain"),
         ErrorReason::RemoteTaskGone => Some("errReasonRemoteTaskGone"),
         ErrorReason::TaskStateConflict => Some("errReasonTaskStateConflict"),
         ErrorReason::TaskDeviceMismatch => Some("errReasonTaskDeviceMismatch"),
@@ -1128,6 +1153,8 @@ pub(crate) fn error_text(
         ErrorReason::TaskFilesInUse => Some("errReasonTaskFilesInUse"),
         ErrorReason::TaskFilesNotDeleted => Some("errReasonTaskFilesNotDeleted"),
         ErrorReason::TaskFileClearPending => Some("errReasonTaskFileClearPending"),
+        ErrorReason::ChangeUrlCredentialOrigin => Some("errReasonChangeUrlCredentialOrigin"),
+        ErrorReason::ChangeUrlCheckpoint => Some("errReasonChangeUrlCheckpoint"),
         ErrorReason::BrowserRequestRequired => Some("taskErrorPostOnlyResume"),
         ErrorReason::TaskRestartTimeout => Some("errReasonTaskRestartTimeout"),
         ErrorReason::CloudUnreachable => Some("accountErrorNetwork"),
@@ -1210,6 +1237,11 @@ impl DownloadStrings {
                 &self.task_error_browser_handoff_source_missing
             }
             HTML_RESPONSE_CHANGED_MESSAGE => &self.task_error_html_changed,
+            fluxdown_protocol::daemon::UNVERIFIED_SOURCE_ERROR => {
+                &self.task_error_unverified_source
+            }
+            HLS_REPLACEMENT_INVALID => &self.task_error_hls_replacement_invalid,
+            HLS_REPLACEMENT_TOO_LARGE => &self.task_error_hls_replacement_too_large,
             _ => raw,
         }
     }
@@ -1230,6 +1262,11 @@ const BROWSER_HANDOFF_SOURCE_MISSING_MESSAGE: &str =
 const UNEXPECTED_HTML_PREFIX: &str = "server returned HTML page (Content-Type: ";
 const HTML_RESPONSE_CHANGED_MESSAGE: &str =
     "the server did not return a complete HTML page; nothing was saved";
+
+// Exact diagnostics persisted by hls_downloader/root.rs::inspect_replacement.
+const HLS_REPLACEMENT_INVALID: &str =
+    "replacement URL did not return an HLS playlist or a recognizable file";
+const HLS_REPLACEMENT_TOO_LARGE: &str = "replacement HLS playlist exceeds 16 MiB";
 
 pub(crate) fn is_unexpected_html(error: &str) -> bool {
     error.starts_with(UNEXPECTED_HTML_PREFIX)
@@ -1331,7 +1368,33 @@ mod tests {
     }
 
     #[test]
-    fn post_only_errors_are_localized_and_others_pass_through()
+    fn hls_replacement_errors_use_the_active_locale() -> Result<(), fluxdown_ui_i18n::I18nError> {
+        let catalog = fluxdown_ui_i18n::I18nCatalog::load_embedded()?;
+        for locale in ["en", "zh"] {
+            let translator = catalog.translator(locale);
+            let strings = DownloadStrings::from_translator(&translator);
+            for (raw, key) in [
+                (
+                    super::HLS_REPLACEMENT_INVALID,
+                    "taskErrorHlsReplacementInvalid",
+                ),
+                (
+                    super::HLS_REPLACEMENT_TOO_LARGE,
+                    "taskErrorHlsReplacementTooLarge",
+                ),
+            ] {
+                let localized = strings.task_error_text(&format!(" {raw}\n")).to_owned();
+                assert_eq!(localized, translator.text(key));
+                assert_ne!(localized, raw);
+                let extended = format!("{raw} (extra detail)");
+                assert_eq!(strings.task_error_text(&extended), extended);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn known_task_errors_are_localized_and_others_pass_through()
     -> Result<(), fluxdown_ui_i18n::I18nError> {
         let catalog = fluxdown_ui_i18n::I18nCatalog::load_embedded()?;
         let translator = catalog.translator("en");
@@ -1360,6 +1423,10 @@ mod tests {
         assert_eq!(
             super::error_text(&translator, &error),
             translator.text("taskErrorPostOnlyResume")
+        );
+        assert_eq!(
+            strings.task_error_text(fluxdown_protocol::daemon::UNVERIFIED_SOURCE_ERROR),
+            translator.text("taskErrorUnverifiedSource")
         );
         assert_eq!(strings.task_error_text("disk full"), "disk full");
         Ok(())

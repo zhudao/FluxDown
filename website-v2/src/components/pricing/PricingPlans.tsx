@@ -5,7 +5,7 @@ import { pricing } from "@/i18n/messages/pricing";
 import { BrandIcon } from "@/components/icons/brand";
 import { formatMinor } from "@/components/pay/money";
 import { PlanBadge, PlanRibbon } from "./PlanBadge";
-import { isCard, planBrief } from "./plans";
+import { formatCardPeriod, isCard, planBrief } from "./plans";
 import WebPurchase from "./WebPurchase";
 import type { CloudPlan } from "./types";
 import { readReferralLink } from "./referralLink";
@@ -18,15 +18,6 @@ interface Props {
 }
 
 type Catalog = { state: "loading" } | { state: "ready"; plans: CloudPlan[] } | { state: "error" };
-
-/** Column counts per breakpoint for N plan cells (md is always 2). */
-function lgCols(total: number): number {
-  if (total <= 2) return 2;
-  if (total === 4) return 4;
-  return 3;
-}
-
-const LG_GRID: Record<number, string> = { 2: "lg:grid-cols-2", 3: "lg:grid-cols-3", 4: "lg:grid-cols-4" };
 
 /**
  * Plan columns: the always-free desktop app first, then the live FluxCloud catalog.
@@ -64,12 +55,14 @@ export default function PricingPlans({ lang, downloadHref, sourceHref }: Props) 
 
   const cells: ReactNode[] = [<AppCell key="app" lang={lang} downloadHref={downloadHref} sourceHref={sourceHref} />];
   if (catalog.state === "loading") {
-    cells.push(<SkeletonCell key="s1" label={t.loading} />, <SkeletonCell key="s2" label={t.loading} />);
+    cells.push(<SkeletonCell key="loading" label={t.loading} />);
   } else if (catalog.state === "ready") {
-    for (const plan of catalog.plans.filter((p) => !isCard(p))) cells.push(<CloudPlanCell key={plan.code} plan={plan} lang={lang} autoOpen={plan.code === linkPlan} />);
+    for (const plan of catalog.plans) {
+      if (plan.code === "free") continue;
+      cells.push(<CloudPlanCell key={`cloud-${plan.code}`} plan={plan} lang={lang} autoOpen={plan.code === linkPlan} />);
+    }
   } else {
     cells.push(
-      <PlanShell key="fb-free" tag={t.cloudTag} name={t.fallback.freeName} price={t.free} desc={t.fallback.freeDesc} />,
       <PlanShell
         key="fb-life"
         tag={t.cloudTag}
@@ -83,46 +76,16 @@ export default function PricingPlans({ lang, downloadHref, sourceHref }: Props) 
     );
   }
 
-  const total = cells.length;
-  const cols = lgCols(total);
-  const mdFill = total % 2;
-  const lgFill = (cols - (total % cols)) % cols;
-
-  const cards = catalog.state === "ready" ? catalog.plans.filter(isCard) : [];
-  const cardT = pricing[lang].cards;
-
   return (
-    <>
     <div className="fig">
       <div className="fig-bar">
         <span>{t.figTag}</span>
         <span>{t.figCaption}</span>
       </div>
-      <div className={`cells grid-cols-1 md:grid-cols-2 ${LG_GRID[cols]}`} aria-busy={catalog.state === "loading"}>
+      <div className="cells plan-list" aria-busy={catalog.state === "loading"}>
         {cells}
-        {Array.from({ length: mdFill }, (_, i) => (
-          <div key={`md${i}`} aria-hidden className="plan-fill hidden md:block lg:hidden" />
-        ))}
-        {Array.from({ length: lgFill }, (_, i) => (
-          <div key={`lg${i}`} aria-hidden className="plan-fill hidden lg:block" />
-        ))}
       </div>
-      <p className="border-t border-line px-5 py-3.5 text-center text-[13px] text-muted">{t.freeNote}</p>
     </div>
-    {cards.length > 0 && (
-      <section className="mt-12" aria-label={cardT.title}>
-        <h3 className="h3">{cardT.title}</h3>
-        <p className="mt-2 max-w-2xl text-sm leading-relaxed text-muted">{cardT.lede}</p>
-        <div className="fig mt-5">
-          <div className="cells grid-cols-1 md:grid-cols-2 lg:grid-cols-3">
-            {cards.map((plan) => (
-              <CloudPlanCell key={plan.code} plan={plan} lang={lang} autoOpen={plan.code === linkPlan} />
-            ))}
-          </div>
-        </div>
-      </section>
-    )}
-    </>
   );
 }
 
@@ -169,7 +132,7 @@ function CloudPlanCell({ plan, lang, autoOpen }: { plan: CloudPlan; lang: Lang; 
       ribbon={<PlanRibbon plan={plan} />}
       price={priceMinor === 0 ? t.free : formatMinor(priceMinor, plan.currency, lang)}
       strike={c != null && c.effectivePriceMinor < plan.priceMinor ? formatMinor(plan.priceMinor, plan.currency, lang) : undefined}
-      period={priceMinor > 0 ? (isCard(plan) ? pricing[lang].cards.period(plan.billingPeriodDays ?? 0) : t.oneTime) : undefined}
+      period={isCard(plan) ? formatCardPeriod(plan.billingPeriodDays ?? 0, lang) : paid ? t.oneTime : undefined}
       campaign={
         c && (
           <div className="mb-5 mt-3 flex flex-wrap items-center gap-x-3 gap-y-1 border border-accent/30 bg-accent-soft px-3 py-2 text-xs">
@@ -242,7 +205,7 @@ function PlanShell(p: ShellProps) {
           ))}
         </ul>
       )}
-      {p.footer && <div className="mt-auto pt-8">{p.footer}</div>}
+      {p.footer && <div className="mt-auto max-w-md pt-8">{p.footer}</div>}
     </article>
   );
 }

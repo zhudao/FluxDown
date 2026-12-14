@@ -137,7 +137,7 @@ pub(crate) fn reason_key(reason: ErrorReason, context: ErrorContext) -> Option<&
         | ErrorReason::ReferralPlanExcluded
         | ErrorReason::ReferralCodeTaken => return crate::billing::billing_reason_key(reason),
         // 插件市场、Doctor、API 服务切换与云端推送由各自页面展示;AI 助手的额度、会话上限与确认过期由
-        // 助手面板展示;云端主题市场由外观页展示;这里退回按 code 的通用文案。
+        // 助手面板展示;云端主题市场由外观页展示;投递错误由任务页面展示。这里退回按 code 的通用文案。
         ErrorReason::AssistantQuotaExceeded
         | ErrorReason::AssistantSessionLimit
         | ErrorReason::AssistantConfirmExpired
@@ -155,6 +155,7 @@ pub(crate) fn reason_key(reason: ErrorReason, context: ErrorContext) -> Option<&
         | ErrorReason::OfflineNotReady
         | ErrorReason::OfflineDeliveryMonthlyExceeded
         | ErrorReason::OfflineDeliveryDailyExceeded
+        | ErrorReason::DispatchDeliveryUncertain
         | ErrorReason::MarketUnreachable
         | ErrorReason::MarketIndexInvalid
         | ErrorReason::MarketIndexRollback
@@ -176,6 +177,14 @@ pub(crate) fn reason_key(reason: ErrorReason, context: ErrorContext) -> Option<&
         | ErrorReason::NotifyTargetInvalid
         | ErrorReason::SoundUnplayable
         | ErrorReason::RssImageProxyUnverifiable
+        | ErrorReason::ChangeUrlCredentialOrigin
+        | ErrorReason::ChangeUrlCheckpoint
+        | ErrorReason::OfflinePublicationBusy
+        | ErrorReason::OfflineTaskBusy
+        | ErrorReason::OfflineTargetChanged
+        | ErrorReason::RpcReplyLost
+        | ErrorReason::RpcRequestNotSubmitted
+        | ErrorReason::RpcCapabilitiesRefreshing
         | ErrorReason::Unknown => return None,
     })
 }
@@ -325,6 +334,16 @@ mod tests {
             error_key(&offline, ErrorContext::Sync),
             "cloudSyncErrorNetwork"
         );
+        assert_eq!(
+            error_key(&offline, ErrorContext::General),
+            "localServiceDisconnected"
+        );
+    }
+
+    #[test]
+    fn rpc_not_dispatched_uses_unavailable_fallback() {
+        let offline = RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+            .with_reason(ErrorReason::RpcRequestNotSubmitted);
         assert_eq!(
             error_key(&offline, ErrorContext::General),
             "localServiceDisconnected"

@@ -52,6 +52,8 @@ For desktop loopback listeners, core API requests must also use Host `127.0.0.1`
 
 `/download*` uses the external-download flow: desktop may ask for confirmation or create silently under do-not-disturb settings; headless has no confirmation window and creates directly after authorization. `aria2.addUri` / `aria2.addTorrent` and management `POST /api/v1/tasks` always create directly, without that confirmation flow. **Headless takeover and aria2 are unavailable before first setup**.
 
+If you have identified an HLS playlist whose URL lacks a `.m3u8` suffix, set `"hlsHint": true` on the request to `POST /download` or on the corresponding item in `POST /download/batch`. Keep the original URL, including any signature. Omit the hint for ordinary files. A MIME type alone does not set this flag, and the playlist's byte count is not a file size estimate for the finished video.
+
 ## Batch RPC and slow methods
 
 aria2 `/jsonrpc` accepts a top-level JSON array, executing entries in order and returning corresponding responses; `system.multicall` accepts nested calls. Every authenticated child needs its own leading `token:xxx` param (POST can alternatively share a valid token header); a token only on the outer multicall envelope is insufficient. Nested multicall is forbidden.
@@ -109,29 +111,50 @@ curl -X POST http://<host>:17800/jsonrpc \
 
 `CreateTaskRequest` accepts `url` (required), and optional `fileName`, `saveDir`, `segments`, `cookies`, `referrer`, `proxyUrl`, `userAgent`, `queueId`, `checksum` (`algo=hexhash`), and `headers` — all camelCase in the JSON body. A supplied `fileName` is sanitized (path separators and `..` stripped) so the download always stays inside its save directory. The full schema is in the OpenAPI document below.
 
+## Verify a completed download
+
+`POST /api/v1/tasks/{id}/verify` reads the completed task's single file from disk and compares it against a digest you provide. Use the management API token and send both `algorithm` (`md5`, `sha1`, `sha256`, or `sha512`) and `expectedHex`. Supply only the hexadecimal digest, without an algorithm prefix: 32, 40, 64, or 128 characters respectively. Letter case and surrounding whitespace are ignored.
+
+```bash
+curl -X POST "http://<host>:17800/api/v1/tasks/<task-id>/verify" \
+  -H "Authorization: Bearer <token>" \
+  -H "Content-Type: application/json" \
+  -d '{"algorithm":"sha256","expectedHex":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}'
+```
+
+Only the actual digest is saved. The expected digest applies to this comparison only and does not change the task's download `checksum`. A completed check returns HTTP 200 with `{ "fileHash": "algo=hex", "matches": true }` or `matches: false` if they differ. HTTP 400 means invalid input or no eligible completed file, 404 means an unknown task, and 409 means a check is already running or the task or file changed during the check. This is not BitTorrent piece verification.
+
 ## MCP (Model Context Protocol)
 
 FluxDown speaks [MCP](https://modelcontextprotocol.io) over HTTP, so AI clients (Claude Desktop, Cursor, Cline, and any MCP-capable agent) can drive downloads in natural language. It's a single endpoint, `POST /mcp`, protected by the same token as the management API.
 
 MCP is JSON-RPC 2.0 over one HTTP endpoint (not REST) — every operation is one POST to `/mcp`, distinguished by the `method` in the body, using the stateless subset of the Streamable HTTP transport: requests get an `application/json` response, notifications get `202 Accepted`, and no session id is tracked. Authenticate with `Authorization: Bearer <token>` (or `X-FluxDown-Token`); the spec permits a static bearer token for internal deployments in place of OAuth 2.1.
 
-### Tools
+### Tools (15)
 
 A client calls `tools/list` to discover these at runtime (each ships a full JSON Schema for its arguments), then `tools/call` to invoke one:
 
 | Tool | What it does | Arguments |
 |---|---|---|
-| `download_add` | Create a download task (HTTP/HTTPS/FTP/magnet/BitTorrent). Returns the new task id. | `url` (required); optional `fileName`, `saveDir`, `segments`, `proxyUrl`, `cookies`, `referrer`, `userAgent`, `queueId`, `checksum` |
+| `download_add` | Create a download task (HTTP/HTTPS/FTP/magnet/BitTorrent). Returns the new task id. | Required `url`. Optional `fileName`, `saveDir`, `segments`, `proxyUrl`, `cookies`, `referrer`, `userAgent`, `queueId`, `checksum`, `autoSelect` (boolean, defaults to `false`) |
 | `download_list` | List tasks, optionally filtered by status. | `status` (optional: `all`/`pending`/`downloading`/`paused`/`completed`/`error`/`preparing`) |
-| `download_get` | Get one task's full detail by id. | `taskId` (required) |
+| `download_get` | Return `{ task, pendingSelection }`. A task with status 5 (Preparing) is waiting for input if `pendingSelection` is non-null. | `taskId` (required) |
+| `download_selection_list` | Return `{ selections, count }` for pending requests. | Optional `taskId` |
+| `download_selection_resolve` | Answer a pending request. Returns `{ resolved: requestId }`. | Required `taskId`, `requestId`. For HLS or variants, supply `optionIndex`. For BT, use `fileIndices` (omit or pass `[]` for all files), optional `saveDir` and `customName`. |
 | `download_pause` | Pause a task. | `taskId` (required) |
 | `download_resume` | Resume a paused task. | `taskId` (required) |
 | `download_pause_all` | Pause all active tasks (pending / downloading / preparing). | none |
 | `download_resume_all` | Resume all paused tasks. | none |
 | `download_remove` | Delete a task, optionally removing the file on disk. | `taskId` (required); optional `deleteFiles` (bool) |
+| `download_verify` | Compare a completed file with an expected digest; returns `fileHash` and `matches` as described above. A mismatch is not a tool error. | `taskId`, `algorithm`, `expectedHex` (all required) |
 | `queue_list` | List all named queues and their config. | none |
+| `rss_list` | List RSS subscriptions and their current state. | none |
+| `rss_add` | Subscribe to a feed. | Required `url`. Optional `name`, `queueId`, `saveDir`, `intervalMinutes`, `autoDownload`. |
+| `rss_remove` | Remove a subscription and its collected items. | Required `sourceId` |
 
-All nine map straight onto the management API's host capabilities, so an MCP client and a REST client see exactly the same tasks and queues.
+Each request includes `taskId`, `requestId`, `kind`, `defaultChoice` and `deadlineUnixMs`. For `hls` or `variant`, copy the desired `index` from `kind.options` into `optionIndex`. For `bt`, use the indices from `kind.files`. Answer `fileExists` and `plugin` requests in the FluxDown window. If the request expires or another client answers first, refresh the list.
+
+Pending requests appear only when a desktop, web or tray client is listening for selections. Without one, the daemon applies defaults immediately. For unattended downloads, set `autoSelect: true` in `download_add` to skip prompts even with a client connected. FluxDown selects all BT files, the highest-bandwidth HLS stream and plugin defaults.
 
 ### Connecting a client
 
@@ -172,8 +195,8 @@ fluxdown://download?url=<percent-encoded URL>&filename=<optional name>
 
 Who answers it depends on the platform:
 
-- **Desktop (Windows, macOS, Linux)** — the app registers the protocol handler (Windows registry on every startup; a `CFBundleURLTypes` declaration on macOS; an `x-scheme-handler` entry in the `.desktop` file on Linux). Opening a `fluxdown://` URL launches the app (or forwards to the already-running instance) and routes the request into the same external-download flow as browser-extension requests: a quick-download confirmation by default, silent task creation if the user enabled no-prompt downloads. On Android and in restricted desktop environments, the browser extension itself can deliver through this protocol — see [the fluxdown:// protocol mode](/docs/en/browser-extension/usage/).
-- **Android** — the app declares a VIEW intent-filter for the scheme. Opening the URL wakes the app and shows the new-download sheet with `url` and `filename` pre-filled; the user confirms before anything downloads. Successive protocol URLs arriving while the sheet is open are merged into it as additional lines (this is how the browser extension delivers batch downloads on Android).
+- **Desktop (Windows, macOS, Linux)** — the app registers the protocol handler (Windows registry on every startup; a `CFBundleURLTypes` declaration on macOS; an `x-scheme-handler` entry in the `.desktop` file on Linux). Opening a `fluxdown://` URL launches the app (or forwards to the already-running instance) and routes the request into the same external-download flow as browser-extension requests: a quick-download confirmation by default, silent task creation if the user enabled no-prompt downloads. The [browser extension](/docs/en/browser-extension/usage/) can use this protocol for simple desktop downloads. It uses Native Messaging for local HLS links that require a playlist hint.
+- **Android** — the app declares a VIEW intent-filter for the scheme. Opening the URL wakes the app and shows the new-download sheet with `url` and `filename` pre-filled; the user confirms before anything downloads. Successive protocol URLs arriving while the sheet is open are merged into it as additional lines. The browser extension hands the original links to the app through Android VIEW intents, which can also carry per-link HLS hints.
 
 A plain HTML link is enough to integrate:
 

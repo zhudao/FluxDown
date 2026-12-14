@@ -149,6 +149,65 @@ struct TaskDetailTests {
 
     // MARK: 模型派生
 
+    @Test func recreationUsesCurrentSourceInsteadOfOriginalWrapper() {
+        var failed = task(url: "https://mirror.example/a.bin", status: .failed, origin: "thunder://obsolete")
+        failed.saveDir = "/downloads"
+        failed.queueId = "saved-queue"
+        #expect(failed.canRedownload)
+        #expect(failed.redownloadRequest == CreateTaskRequest(
+            url: "https://mirror.example/a.bin", fileName: "a.bin", saveDir: "/downloads", queueId: "saved-queue"
+        ))
+    }
+
+    @Test func browserOnlyTasksHaveNoRedownloadInMissingDetailOrAvailableMenu() throws {
+        for (url, origin) in [
+            ("  BLoB:https://example.com/opaque", "https://example.com/page"),
+            ("https://example.com/a.bin", "data:application/octet-stream;base64,AA=="),
+        ] {
+            var completed = task(url: url, status: .completed, origin: origin)
+            #expect(!completed.canRedownload)
+            completed.fileMissing = true
+            var state = HostState()
+            state.tasks = [completed]
+            let model = try #require(TaskDetailModel(state: state, taskId: completed.taskId))
+            #expect(model.visual == .missing)
+            #expect(!model.showsMissingFileRedownload)
+        }
+    }
+
+    @Test func capturedRequestsCannotBeRedownloaded() throws {
+        for status in [TaskStatus.completed, .failed] {
+            var captured = task(url: "https://example.com/a.bin", status: status)
+            captured.requestMethod = "POST"
+            #expect(!captured.canRedownload)
+            captured.fileMissing = true
+            var state = HostState()
+            state.tasks = [captured]
+            let model = try #require(TaskDetailModel(state: state, taskId: captured.taskId))
+            #expect(!model.showsMissingFileRedownload)
+        }
+    }
+
+    @Test func missingDetailPreservesReplayableProtocolsForTheBuildFlavor() throws {
+        func model(for url: String) throws -> TaskDetailModel {
+            var completed = task(url: url, status: .completed)
+            completed.fileMissing = true
+            var state = HostState()
+            state.tasks = [completed]
+            return try #require(TaskDetailModel(state: state, taskId: completed.taskId))
+        }
+        let http = try model(for: "https://example.com/a.bin")
+        let torrentFile = try model(for: "torrent-file://local")
+        let magnet = try model(for: "magnet:?xt=urn:btih:abc")
+        #expect(http.showsMissingFileRedownload)
+        #expect(!torrentFile.showsMissingFileRedownload)
+        #if FULL_FLAVOR
+        #expect(magnet.showsMissingFileRedownload)
+        #else
+        #expect(!magnet.showsMissingFileRedownload)
+        #endif
+    }
+
     @Test func heroSpansUseInclusiveEnd() {
         var state = HostState()
         let t = task(status: .downloading, downloaded: 50, total: 100)

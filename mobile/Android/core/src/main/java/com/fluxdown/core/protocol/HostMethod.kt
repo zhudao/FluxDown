@@ -21,11 +21,17 @@ object HostMethod {
     /** 任务全生命周期速度曲线与统计（`TaskSpeedHistoryQuery` → `TaskSpeedHistoryDto | null`）；旧主机无此方法。 */
     const val daemonTaskSpeedHistory = "daemon.task.speedHistory"
     const val daemonTaskCreate = "daemon.task.create"
+    /** Read the completed torrent artifact on its owning host and start interactive BT creation. */
+    const val daemonTaskCreateFromTorrent = "daemon.task.createFromTorrent"
+    const val daemonTaskPreflightCreate = "daemon.task.preflightCreate"
     const val daemonTaskPause = "daemon.task.pause"
     const val daemonTaskResume = "daemon.task.resume"
     const val daemonTaskRename = "daemon.task.rename"
     /** 更换任务下载源地址（`{taskId, url}`，语义同旧 `PUT /api/v1/tasks/{id}/url`）。 */
     const val daemonTaskChangeUrl = "daemon.task.changeUrl"
+    // 仅供本机 agent 调用，网关不转发。
+    const val daemonTaskRenewOffline = "daemon.task.renewOffline"
+    const val daemonTaskOfflineRenewalTarget = "daemon.task.offlineRenewalTarget"
     /** 修改任务线程数（`SetTaskSegmentsParams`），已下进度保留；完成或不存在的任务返回 `not-found`。 */
     const val daemonTaskSetSegments = "daemon.task.setSegments"
     /** 切换 BT 选片（`SetTaskPiecePickingParams`）：省略的字段保持不变；非 BT 或不存在返回 `not-found`。 */
@@ -34,6 +40,8 @@ object HostMethod {
     const val daemonTaskPauseAll = "daemon.task.pauseAll"
     const val daemonTaskResumeAll = "daemon.task.resumeAll"
     const val daemonTaskRescan = "daemon.task.rescan"
+    /** 由 Rust 会话重新下载流程使用。`recreateIfPresent` 时返回是否需要重建任务。 */
+    const val daemonTaskRestartFile = "daemon.task.restartFile"
     const val daemonTaskSetSeedLimits = "daemon.task.setSeedLimits"
     const val daemonTaskVerify = "daemon.task.verify"
     /** 已完成任务落盘文件的哈希（`{taskId, algorithm}` → `{fileHash}`），结果同时记入任务 `fileHash`。 */
@@ -380,6 +388,7 @@ object HostCapability {
     const val daemonWebhooks = "daemon.webhooks"
     const val daemonSelections = "daemon.selections"
     const val daemonFiles = "daemon.files"
+    const val daemonCreateFromTorrent = "daemon.createFromTorrent"
     const val agentGateway = "agent.gateway"
     const val agentAuth = "agent.auth"
     const val agentSync = "agent.sync"

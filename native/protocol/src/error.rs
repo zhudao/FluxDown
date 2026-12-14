@@ -108,12 +108,18 @@ pub enum ErrorReason {
     RemoteTaskGone,
     /// 保存目录在目标设备上不可用（路径风格不符 / 非绝对路径 / 无法创建）。
     SaveDirUnavailable,
+    /// A dispatch may have been applied, but no reliable receipt was available. Do not replay.
+    DispatchDeliveryUncertain,
     /// 删除任务：文件正被其他程序占用，无法删除；任务记录已保留。
     TaskFilesInUse,
     /// 删除任务：任务文件无法删除（权限 / 磁盘 / 清理超时等）；任务记录已保留。
     TaskFilesNotDeleted,
     /// 文件清理尚未完成，必须从原保存位置恢复清理后才能编辑路径。
     TaskFileClearPending,
+    /// The new origin cannot receive the task's stored request context.
+    ChangeUrlCredentialOrigin,
+    /// The task's saved download plan cannot be transferred to the new link.
+    ChangeUrlCheckpoint,
     /// 重新下载：浏览器接管的请求必须由浏览器重新发起。
     BrowserRequestRequired,
     /// Redownload was refused because the previous worker has not stopped.
@@ -233,12 +239,25 @@ pub enum ErrorReason {
     OfflineDeliveryMonthlyExceeded,
     /// 离线下载：今日取回流量达到每日上限（成本护栏，UTC 次日重置）。
     OfflineDeliveryDailyExceeded,
+    /// Offline renewal was blocked by an in-flight publication before making any changes.
+    OfflinePublicationBusy,
+    /// A failed offline task's previous operation is still finishing; nothing changed.
+    OfflineTaskBusy,
+    /// The retained-video decision changed; the supplied addresses were not installed.
+    OfflineTargetChanged,
     /// 云同步补填：请求头格式不正确（须为「名称: 值」行或字符串值的 JSON 对象）。
     SyncInvalidHeaders,
     /// 云同步补填：缺少必填的凭据，`field` 为缺少的字段名。
     SyncCredentialRequired,
     /// 云同步补填：本设备的下载服务不支持该类内容（版本过旧或功能未编入），无法创建。
     SyncFeatureMissing,
+    /// The RPC was sent but the connection closed before a reply arrived.
+    /// A mutating request may already have taken effect.
+    RpcReplyLost,
+    /// The peer rejected the RPC before submitting it for execution.
+    RpcRequestNotSubmitted,
+    /// The peer rejected the RPC while draining for a capability refresh.
+    RpcCapabilitiesRefreshing,
     /// 对端发送了本端不认识的原因。
     #[serde(other)]
     Unknown,
@@ -285,6 +304,9 @@ pub struct RpcErrorData {
     pub revision: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<ErrorReason>,
+    /// The dispatch was definitively refused or never sent; preserve the failure reason separately.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dispatch_not_delivered: bool,
     /// Redacted plugin operation details for display and copying.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plugin_detail: Option<PluginFailureDetail>,
@@ -300,14 +322,72 @@ impl RpcErrorData {
             field: None,
             revision: None,
             reason: None,
+            dispatch_not_delivered: false,
             plugin_detail: None,
         }
+    }
+
+    /// An unavailable RPC known not to have been dispatched.
+    #[must_use]
+    pub const fn not_dispatched() -> Self {
+        Self::new(ApplicationErrorCode::Unavailable, true)
+            .with_reason(ErrorReason::RpcRequestNotSubmitted)
     }
 
     /// 附加细分失败原因。
     #[must_use]
     pub const fn with_reason(mut self, reason: ErrorReason) -> Self {
         self.reason = Some(reason);
+        self
+    }
+
+    #[must_use]
+    pub const fn dispatch_delivery_uncertain() -> Self {
+        Self::new(ApplicationErrorCode::Unavailable, false)
+            .with_reason(ErrorReason::DispatchDeliveryUncertain)
+    }
+
+    #[must_use]
+    pub fn is_dispatch_delivery_uncertain(&self) -> bool {
+        use ApplicationErrorCode as Code;
+        if self.reason == Some(ErrorReason::DispatchDeliveryUncertain) {
+            return true;
+        }
+        if self.dispatch_not_delivered {
+            return false;
+        }
+        // Older hosts mapped some bare HTTP errors to normal refusals, even
+        // when the receiver could already have processed the request.
+        match self.reason {
+            Some(ErrorReason::TargetDeviceOffline) => false,
+            Some(ErrorReason::PeerNotPaired | ErrorReason::PeerClockSkew)
+                if self.code == Code::Unauthorized =>
+            {
+                true
+            }
+            Some(
+                ErrorReason::PairingNotFluxDown
+                | ErrorReason::RateLimited
+                | ErrorReason::SessionExpired,
+            ) => true,
+            None | Some(ErrorReason::Unknown)
+                if matches!(self.code, Code::InvalidArgument | Code::NotFound) =>
+            {
+                true
+            }
+            _ => matches!(
+                self.code,
+                Code::Unavailable | Code::Timeout | Code::Cancelled | Code::Internal
+            ),
+        }
+    }
+
+    /// Mark a proven rejection without discarding the original cause.
+    #[must_use]
+    pub fn confirm_dispatch_rejection(mut self) -> Self {
+        if self.reason != Some(ErrorReason::DispatchDeliveryUncertain) {
+            self.dispatch_not_delivered = true;
+        }
         self
     }
 }
@@ -323,6 +403,22 @@ pub struct RpcErrorObject {
 }
 
 impl RpcErrorObject {
+    /// Only understood refusals prove that a dispatch can safely be retried.
+    #[must_use]
+    pub fn is_dispatch_delivery_uncertain(&self) -> bool {
+        match (self.code, &self.data) {
+            (APPLICATION_ERROR_CODE, Some(data)) => data.is_dispatch_delivery_uncertain(),
+            (
+                PARSE_ERROR_CODE
+                | INVALID_REQUEST_CODE
+                | METHOD_NOT_FOUND_CODE
+                | INVALID_PARAMS_CODE,
+                None,
+            ) => false,
+            _ => true,
+        }
+    }
+
     /// 创建带稳定 FluxDown 应用错误详情的错误对象。
     #[must_use]
     pub fn application(message: impl Into<String>, data: RpcErrorData) -> Self {
@@ -359,6 +455,63 @@ mod tests {
     use serde_json::json;
 
     use super::{ApplicationErrorCode, ErrorReason, RpcErrorData};
+
+    #[test]
+    fn known_rejections_are_not_mistaken_for_ambiguous_legacy_failures() {
+        use ApplicationErrorCode as Code;
+        use ErrorReason as Reason;
+        for (code, reason, uncertain) in [
+            (Code::Unavailable, None, true),
+            (Code::Timeout, None, true),
+            (Code::Internal, None, true),
+            (Code::Unavailable, Some(Reason::PeerOffline), true),
+            (Code::Unauthorized, Some(Reason::PeerNotPaired), true),
+            (Code::Unauthorized, Some(Reason::PeerClockSkew), true),
+            (
+                Code::InvalidArgument,
+                Some(Reason::PairingNotFluxDown),
+                true,
+            ),
+            (Code::Conflict, Some(Reason::PeerOffline), false),
+            (Code::Unavailable, Some(Reason::TargetDeviceOffline), false),
+            (Code::Unavailable, Some(Reason::RateLimited), true),
+            (Code::Unauthorized, Some(Reason::SessionExpired), true),
+            (Code::NotFound, None, true),
+            (Code::InvalidArgument, None, true),
+            (
+                Code::InvalidArgument,
+                Some(Reason::SaveDirUnavailable),
+                false,
+            ),
+            (
+                Code::Unavailable,
+                Some(Reason::DispatchDeliveryUncertain),
+                true,
+            ),
+        ] {
+            let mut data = RpcErrorData::new(code, true);
+            data.reason = reason;
+            assert_eq!(data.is_dispatch_delivery_uncertain(), uncertain, "{data:?}");
+        }
+    }
+
+    #[test]
+    fn confirmed_refusal_round_trips_without_losing_the_failure_reason() {
+        for reason in [ErrorReason::RateLimited, ErrorReason::CloudUnreachable] {
+            let refused = RpcErrorData::new(ApplicationErrorCode::Unavailable, true)
+                .with_reason(reason)
+                .confirm_dispatch_rejection();
+            let decoded: RpcErrorData =
+                serde_json::from_value(serde_json::to_value(refused).expect("encode"))
+                    .expect("decode");
+            assert_eq!(decoded.reason, Some(reason));
+            assert!(!decoded.is_dispatch_delivery_uncertain());
+        }
+
+        let uncertain = RpcErrorData::dispatch_delivery_uncertain().confirm_dispatch_rejection();
+        assert!(uncertain.is_dispatch_delivery_uncertain());
+        assert!(!uncertain.dispatch_not_delivered);
+    }
 
     #[test]
     fn reason_is_optional_and_tolerates_unknown_values() {

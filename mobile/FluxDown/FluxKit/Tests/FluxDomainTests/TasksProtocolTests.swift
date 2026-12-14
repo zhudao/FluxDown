@@ -338,6 +338,7 @@ struct TasksProtocolTests {
     @Test func taskErrorMessageLocalization() {
         #expect(TaskErrorMessage.localizationKey(for: TaskErrorMessage.postOnlyEndpoint) == "taskErrorPostOnlyEndpoint")
         #expect(TaskErrorMessage.localizationKey(for: " " + TaskErrorMessage.postOnlyResume + "\n") == "taskErrorPostOnlyResume")
+        #expect(TaskErrorMessage.localizationKey(for: "download address changed; the existing partial file was kept because the new source could not be verified") == "taskErrorUnverifiedSource")
         #expect(TaskErrorMessage.localizationKey(for: TaskErrorMessage.browserOnlyResume) == "taskErrorBrowserOnlyResume")
         #expect(TaskErrorMessage.localizationKey(for: TaskErrorMessage.browserHandoffSourceMissing) == "taskErrorBrowserHandoffSourceMissing")
         #expect(TaskErrorMessage.localizationKey(for: "connection reset") == nil)
@@ -346,6 +347,16 @@ struct TasksProtocolTests {
         #expect(TaskErrorMessage.displayText(" server returned HTML page (Content-Type: text/html), redirected to /login\n", localize: { "L:" + $0 }) == "L:taskErrorUnexpectedHtml")
         #expect(TaskErrorMessage.localizationKey(for: "the server did not return a complete HTML page; nothing was saved") == "taskErrorHtmlChanged")
         #expect(TaskErrorMessage.localizationKey(for: "the server did not return a complete HTML page; nothing was saved.") == nil)
+    }
+
+    @Test func hlsReplacementErrorsMatchOnlyCompleteDiagnostics() {
+        for (message, key) in [
+            ("replacement URL did not return an HLS playlist or a recognizable file", "taskErrorHlsReplacementInvalid"),
+            ("replacement HLS playlist exceeds 16 MiB", "taskErrorHlsReplacementTooLarge"),
+        ] {
+            #expect(TaskErrorMessage.displayText(" " + message + "\n", localize: { $0 }) == key)
+            #expect(TaskErrorMessage.localizationKey(for: message + " (extra detail)") == nil)
+        }
     }
 
     // MARK: BT 选片

@@ -32,6 +32,9 @@ use crate::shell::{ShellHost, ShellServices, ShellState, TrayAvailability};
 use crate::state::{AgentState, StateError, StateStore};
 use crate::supervisor::DaemonSupervisor;
 
+#[cfg(any(target_os = "ios", all(test, unix)))]
+mod ios_paths;
+
 /// 等 daemon 首次连上并投影进快照的上限；超时说明宿主提供的 daemon 不可用。
 const DAEMON_READY_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -81,6 +84,7 @@ pub enum AgentStartError {
 /// 运行中的嵌入式 agent。
 pub struct EmbeddedAgent {
     service: Arc<GatewayService>,
+    events: AgentEventHub,
     /// 宿主自身下载（App 自更新）经它取 daemon 的统一出口方案。
     daemon: Arc<DaemonClient>,
     /// App 自更新附带的会员凭据来源（本 agent 的 FluxCloud 账号）。
@@ -119,6 +123,10 @@ pub async fn start_embedded(
     let mut state = store.load().await?;
     // 嵌入式宿主没有对外监听端口：不论持久化状态如何都不是局域网可达。
     state.gateway.lan_active = false;
+    #[cfg(any(target_os = "ios", all(test, unix)))]
+    if ios_paths::rebase_categories(&mut state.preferences, &engine_data_dir) {
+        store.save(&state).await?;
+    }
     let new_device = state.device_id.is_empty();
     if new_device {
         // 状态文件损坏被隔离时先找回旁路保存的身份，云端仍认得这台设备。
@@ -174,6 +182,7 @@ pub async fn start_embedded(
             daemon.clone(),
             supervisor,
             engine_data_dir.clone(),
+            events.clone(),
         )
         .with_shutdown_config(daemon_config.clone()),
     );
@@ -264,11 +273,10 @@ pub async fn start_embedded(
         ));
     }
 
-    let capture = Arc::new(crate::capture::CaptureService::new(
-        daemon.clone(),
-        events.clone(),
-        shell.clone(),
-    ));
+    let capture = Arc::new(
+        crate::capture::CaptureService::new(daemon.clone(), events.clone(), shell.clone())
+            .with_dispatch(remote.clone(), link.clone()),
+    );
     // 兼容 API 不存在：开关恒关、令牌为空，诊断省略网关 / 兼容 API / 硬盘休眠检查。
     let api_switches = Arc::new(fluxdown_api::server::ApiRuntimeSwitches::new(
         false, false, false, false, false,
@@ -344,6 +352,7 @@ pub async fn start_embedded(
 
     let agent = EmbeddedAgent {
         service,
+        events: events.clone(),
         daemon,
         member: Arc::new(cloud_api),
         cancel,
@@ -394,6 +403,7 @@ impl EmbeddedAgent {
     pub async fn shutdown(self) {
         let Self {
             service,
+            events,
             daemon,
             member,
             cancel,
@@ -402,6 +412,7 @@ impl EmbeddedAgent {
         } = self;
         drop(daemon);
         drop(member);
+        events.close_captures().await;
         cancel.cancel();
         for (task, handle) in tasks {
             match handle.await {

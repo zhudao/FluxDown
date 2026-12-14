@@ -59,6 +59,8 @@ data class Task(
     val groupId: String = "",
     val rssSourceId: String = "",
     val fileMissing: Boolean = false,
+    /** 主机确认的目录产物，不从协议或文件名推断。 */
+    val isDirectory: Boolean = false,
     val autoRoute: String = "",
     val sourceBytes: SourceBytes = SourceBytes(),
     val uploadedBytes: Long = 0,
@@ -75,9 +77,21 @@ data class Task(
     val seedUploadLimitBps: Long = 0,
     /** 超级做种：完成（做种）后才实际生效。缺省 / 旧快照为 false。 */
     val btSuperSeeding: Boolean = false,
+    val offlineFailureRevision: Long? = null,
+    /** 自动按内容去重复用现有文件；任务仍为已完成。 */
+    val duplicateDownload: Boolean = false,
+    /** 捕获的非 GET 请求方法；空串表示重新下载无需原请求体。 */
+    val requestMethod: String = "",
 ) {
     /** 复制链接：读 originUrl，空则回退 url（torrent 任务的 url 是哨兵）。 */
     val shareUrl: String get() = originUrl.ifEmpty { url }
+
+    /** A downloaded ordinary torrent on the connected host, not a torrent-backed BT task. */
+    val canCreateFromTorrent: Boolean
+        get() = status == TaskStatus.Completed && !fileMissing &&
+            !url.startsWith("magnet:", ignoreCase = true) && !url.startsWith("torrent-file://", ignoreCase = true) &&
+            fileName.length > 8 && fileName.endsWith(".torrent", ignoreCase = true) &&
+            fileName.none { it == '/' || it == '\\' || it == '\u0000' }
 
     /** 做种中（含排队等做种槽位）：已完成且 seeding_status ∈ {1, 8}；只对本地任务有意义。 */
     val isSeeding: Boolean
@@ -98,11 +112,15 @@ data class Task(
             status == TaskStatus.Preparing || isSeeding
 
     /** `blob:` / `data:` 链接只存在于发起它的浏览器标签页上下文，引擎无法恢复或重试。 */
-    val isBrowserOnlyUrl: Boolean
-        get() {
-            val trimmed = url.trimStart()
-            return trimmed.startsWith("blob:", ignoreCase = true) || trimmed.startsWith("data:", ignoreCase = true)
-        }
+    val isBrowserOnlyUrl: Boolean get() = isBrowserOnly(url)
+
+    /** 重新下载时主机同时校验当前链接和原始链接。 */
+    val hasBrowserOnlySource: Boolean get() = isBrowserOnlyUrl || isBrowserOnly(originUrl)
+
+    private fun isBrowserOnly(value: String): Boolean {
+        val trimmed = value.trimStart()
+        return trimmed.startsWith("blob:", ignoreCase = true) || trimmed.startsWith("data:", ignoreCase = true)
+    }
 
     /** 可恢复：已暂停 / 失败（排除浏览器本地链接），或可恢复做种的已完成任务。 */
     val canResume: Boolean
