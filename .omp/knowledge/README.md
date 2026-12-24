@@ -43,9 +43,11 @@ UI 维护边界：PC 默认指 GPUI（`crates/*` 包 `fluxdown_ui_*` + `native/{
 
 GPUI 下载页侧栏：「状态」文件夹（全部/下载中/已完成/做种中/失败/已暂停；「做种中」对齐 qBittorrent Seeding 过滤器，用户 2026-10-22 决定新增，做种任务同时计入「已完成」）仅「全部」内嵌分类子项，其余状态不显示分类或展开箭头（用户 2026-11-11 决定）；**不做独立的「分类」分区**（用户 2026-09-09 明确决定）；分类的新建/编辑走「全部」内分类子项的右键菜单。
 
-### 更新直链
+### 下载源
 
-123 云盘直链只给 ≥ 0.6.0 的应用内更新（UA `fluxdown-agent|android/<版本>`，空 UA 不给）；官网浏览器下载（含大陆访客）不走 123，大陆走 dl-cn（用户 2026-10-25 决定）。
+大陆访客的官网下载与应用内更新优先走 CNB（`cnb.cool/zerx-lab/FluxDown` 的 Release 附件），缺文件或下载失败时回落 dl-cn（OSS），再到 GitHub；稳定版与 rc 发版后自动同步到 CNB（用户 2026-12-23 决定，取代「官网大陆走 dl-cn」）。非大陆访客仍走 GitHub。细则见 `ops.md` CNB 镜像条。
+
+123 云盘直链只给 ≥ 0.6.0 的应用内更新（UA `fluxdown-agent|android/<版本>`，空 UA 不给），官网浏览器下载不走 123（用户 2026-10-25 决定）；大陆更新器先试 CNB，再试 123。
 
 ### 会员下载
 
@@ -70,6 +72,10 @@ BT 防吸血名字规则（用户 2026-11-12 决定）：按客户端名 / Peer 
 ### 静默更新
 
 静默自动更新（用户 2026-11-15 决定，#326）：默认关、设备本地显式开启；仅全部桌面窗口关闭、无下载 / 做种活动且无需提权时自动安装并重启后台服务，不主动开窗。Android 仍须系统确认，系统包授权不绕过。
+
+### Windows 签名
+
+2026-12-23：稳定版与 rc 的 Windows 产物都用 SignPath Foundation 证书签名，采用「GitHub `signpath-release` 环境人工审批 → 脚本调 SignPath API 批准」。SignPath 条款要求每次发布人工批准，用户知悉以 API 代点可能不被认可、证书可能被撤销，仍决定采用。人工审批不得移除，agent 不得代批。实现见 `ops.md` 构建矩阵，操作见 `release` skill。
 
 ### AI 助手
 
@@ -141,7 +147,7 @@ flowchart TB
 
 **要点**：
 - `fluxdown_api` 只依赖 `&dyn ApiHost`，不碰引擎——同一套 HTTP 面（脚本接管 + aria2 JSON-RPC（POST 与 WS）+ MCP + `/api/v1` 管理 + OpenAPI）可服务任意宿主。
-- 生产链路：GPUI 桌面与 headless 共用 agent + daemon（`AgentApiHost` 将 HTTP 操作转发给 daemon；daemon 的 `actor.rs` 独占引擎）；原生 Android/iOS 经 `native/mobile` 复用进程内 agent + daemon 或远端 `/rpc`。持有引擎的 actor **必须** drain `resolve_rx`（off-actor 插件解析回流）与 `plugin_retry_rx`，否则命中 resolver 的下载会永久挂起。
+- 生产链路：GPUI 桌面与 headless 共用 agent + daemon（`AgentApiHost` 将 HTTP 操作转发给 daemon；daemon 的 `actor.rs` 独占引擎）；原生 Android/iOS 经 `native/mobile` 复用进程内 agent + daemon 或远端 `/rpc`。宿主只驱动 `Engine::next` / `handle` / `stop`，不接管引擎内部通道。
 - 客户端捕获汇入 agent 的同一捕获/确认队列：扩展经 NMH IPC，用户脚本经 `:17800/download`，桌面经 `/rpc` 提交；不是所有前端都经过 HTTP `/download`。
 - **并发模型**: current_thread tokio actor 串行化写；每个下载 spawn 独立 task + CancellationToken；插件 resolve 永不阻塞 actor（off-actor spawn + 通道回流）。
 

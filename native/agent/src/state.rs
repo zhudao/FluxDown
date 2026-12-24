@@ -14,6 +14,7 @@ use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
 use tokio::sync::Mutex;
+use tokio_util::sync::{CancellationToken, DropGuard};
 use uuid::Uuid;
 
 /// FluxCloud 令牌只存在 agent 私有状态与云传输层。
@@ -166,6 +167,7 @@ pub struct AccountSyncData {
     /// 本机仍是这些任务的执行端：恢复绑定才能接着上报进度、执行对端的暂停 / 取消，而不是凭 URL 猜。
     pub remote_bindings: BTreeMap<String, String>,
     pub remote_pending_creates: BTreeSet<String>,
+    pub remote_unreported_cancels: BTreeSet<String>,
     /// 取回到本机的离线文件（本机任务 → 云端任务文件）；与 `remote_bindings` 同理随账号暂存。
     pub offline_bindings: BTreeMap<String, OfflineBinding>,
     pub collections: SyncCollectionData,
@@ -247,6 +249,9 @@ pub struct AgentState {
     pub remote_bindings: BTreeMap<String, String>,
     /// Unconfirmed daemon creates, independent of the current cloud task projection.
     pub remote_pending_creates: BTreeSet<String>,
+    /// 本机已取消、`canceled` 尚未送达云端的任务：绑定已解除，重启后既不得重新接单，
+    /// 也不得当成绑定丢失上报 `failed`。
+    pub remote_unreported_cancels: BTreeSet<String>,
     /// 取回到本机的离线文件：本机 daemon 任务 id → 云端任务文件（当前账号）。
     pub offline_bindings: BTreeMap<String, OfflineBinding>,
     pub link_migration_revision: Option<u64>,
@@ -359,6 +364,7 @@ impl AgentState {
             pulled: self.sync_pulled,
             remote_bindings: std::mem::take(&mut self.remote_bindings),
             remote_pending_creates: std::mem::take(&mut self.remote_pending_creates),
+            remote_unreported_cancels: std::mem::take(&mut self.remote_unreported_cancels),
             offline_bindings: std::mem::take(&mut self.offline_bindings),
             collections: std::mem::take(&mut self.sync_collections),
         };
@@ -383,6 +389,7 @@ impl AgentState {
                 pulled: false,
                 remote_bindings: BTreeMap::new(),
                 remote_pending_creates: BTreeSet::new(),
+                remote_unreported_cancels: BTreeSet::new(),
                 offline_bindings: BTreeMap::new(),
                 collections: SyncCollectionData::default(),
             }),
@@ -394,6 +401,7 @@ impl AgentState {
         self.sync_pulled = next.pulled;
         self.remote_bindings = next.remote_bindings;
         self.remote_pending_creates = next.remote_pending_creates;
+        self.remote_unreported_cancels = next.remote_unreported_cancels;
         self.offline_bindings = next.offline_bindings;
         self.sync_collections = next.collections;
         self.sync_runtime = SyncRuntime::default();
@@ -479,7 +487,10 @@ const CORRUPT_BACKUP_LIMIT: usize = 3;
 pub struct StateStore {
     data_dir: PathBuf,
     state_path: PathBuf,
-    _lock: File,
+    lock: File,
+    lock_released: CancellationToken,
+    /// 触发 `lock_released`。字段在 [`Drop::drop`] 解锁之后才析构，触发时目录锁已经释放。
+    _announce_release: DropGuard,
     /// 下一个快照代际。
     generation: AtomicU64,
     /// 已落盘的最新代际；同时充当写盘互斥锁。
@@ -491,6 +502,15 @@ pub struct StateStore {
     gateway_pipe: std::sync::OnceLock<String>,
 }
 
+impl Drop for StateStore {
+    fn drop(&mut self) {
+        // 只关文件不够：刚派生、还没 exec 的子进程仍继承着锁，紧接着的重启会被挡下。
+        if let Err(error) = FileExt::unlock(&self.lock) {
+            tracing::warn!(%error, "release agent data directory lock failed");
+        }
+    }
+}
+
 /// Windows 上锁争用是 `ERROR_LOCK_VIOLATION`，std 不把它映射为 `WouldBlock`。
 fn is_lock_contended(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::WouldBlock
@@ -500,6 +520,11 @@ fn is_lock_contended(error: &std::io::Error) -> bool {
 }
 
 impl StateStore {
+    /// 最后一个持有者放手、`agent.lock` 释放之后触发。
+    pub(crate) fn lock_released(&self) -> CancellationToken {
+        self.lock_released.clone()
+    }
+
     /// 打开状态目录并获取 `<data-dir>/agent.lock`。
     pub async fn open(data_dir: PathBuf) -> Result<Self, StateError> {
         tokio::fs::create_dir_all(&data_dir).await?;
@@ -526,10 +551,13 @@ impl StateStore {
             }
         };
         remove_stale_temp_files(&data_dir).await;
+        let lock_released = CancellationToken::new();
         Ok(Self {
             state_path: data_dir.join("agent-state.json"),
             data_dir,
-            _lock: lock,
+            lock,
+            _announce_release: lock_released.clone().drop_guard(),
+            lock_released,
             generation: AtomicU64::new(1),
             written: Mutex::new(0),
             acl_dir_ready,
