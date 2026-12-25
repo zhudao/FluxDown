@@ -192,10 +192,6 @@ pub fn maybe_decompress_stream<'a>(
 // Resolve file info (HEAD probe → GET fallback)
 // ---------------------------------------------------------------------------
 
-/// 由浏览器本地链接（`blob:` / `data:`）发起的代管任务无法由下载引擎恢复 / 重试时的错误文案。
-/// 客户端按全文匹配本地化（GPUI / Web / Android / iOS 镜像同一字符串），改动须同步各端。
-pub const BROWSER_ONLY_RESUME_MESSAGE: &str = "This task was started from a browser-only link (blob:/data:) and cannot be resumed; start it again from the browser";
-
 /// 浏览器代管下载完成、FluxDown 归档搬移前源文件已不在磁盘上时的错误文案。
 /// 扩展侧 `browser-handoff.ts` 与四端客户端镜像同一字符串，改动须同步各端。
 pub const BROWSER_HANDOFF_SOURCE_MISSING_MESSAGE: &str =
@@ -538,6 +534,15 @@ struct HttpOutput {
     lease: Option<Arc<Path>>,
 }
 
+/// 暂停或删除时立刻不再等服务器应答：它可能几十秒没有动静，期间任务停不下来，还占着名额。
+async fn until_cancelled<T>(
+    cancel: &CancellationToken,
+    work: impl Future<Output = Result<T, DownloadError>>,
+) -> Result<T, DownloadError> {
+    let done = cancel.run_until_cancelled(work).await;
+    done.unwrap_or(Err(DownloadError::Cancelled))
+}
+
 async fn run_download_inner(
     p: &mut DownloadParams,
     preprobed: Option<Result<PreprobedInfo, DownloadError>>,
@@ -759,15 +764,22 @@ async fn run_download_inner(
                     p.spec.method.as_str()
                 }
             );
-            let (info, adapted, resp) = resolve_file_info_held(client, &p.url, &p.spec).await?;
+            let (info, adapted, resp) = until_cancelled(
+                &p.cancel_token,
+                resolve_file_info_held(client, &p.url, &p.spec),
+            )
+            .await?;
             applied_spec = adapted.map(std::sync::Arc::new);
             (info, Some(resp))
         } else {
             log_info!("[download] task {} resolving file info...", p.task_id);
             // 非 GET 在这里同样只提交一次：`adapt_probe_request` 把它改走单请求探测并交回
             // 响应，作为数据连接（见 `download_single` 的 `use_held`）。
-            let (info, adapted, held) =
-                adapt_probe_request(client, &p.url, &p.spec, ProbeKind::HeadAndRange, None).await?;
+            let (info, adapted, held) = until_cancelled(
+                &p.cancel_token,
+                adapt_probe_request(client, &p.url, &p.spec, ProbeKind::HeadAndRange, None),
+            )
+            .await?;
             applied_spec = adapted.map(std::sync::Arc::new);
             (info, held)
         };
@@ -1883,9 +1895,8 @@ async fn run_download_inner(
                         .map(|m| m.is_dir())
                         .unwrap_or(false);
                     if !is_dir {
-                        if let Some(version) = &staged_version {
-                            version.recheck_stage(temp_path)?;
-                        }
+                        crate::file_hash::act_on_stage(temp_path, &mut staged_version, |_| Ok(()))
+                            .await?;
                         match publication.remove_unlinked_file(&dst).await {
                             Ok(()) => {
                                 log_info!(
@@ -2752,6 +2763,22 @@ mod single_resume_tests {
             Arc::new(crate::NoopSelection),
         )
         .await?)
+    }
+
+    /// 服务器接了连接却一直不应答：暂停要立刻生效，不能等探测超时。
+    #[tokio::test]
+    async fn cancelling_does_not_wait_for_a_silent_server() -> anyhow::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let url = format!("http://{}/silent.bin", listener.local_addr()?);
+        let params = super::test_support::params_with_interceptor(&url, crate::intercept::noop())
+            .await
+            .map_err(|error| anyhow::anyhow!("{error}"))?;
+        let cancel = params.cancel_token.clone();
+        let run = tokio::spawn(super::run_download(params));
+        let _connection = listener.accept().await?;
+        cancel.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(5), run).await??;
+        Ok(())
     }
 
     /// 一次性 URL（只有第一个请求有效）：fresh、无 hint 的任务只发一个 GET，其响应既给出

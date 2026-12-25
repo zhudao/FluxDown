@@ -4683,6 +4683,49 @@ async fn disconnected_daemon_edit_reports_not_dispatched_over_gateway_socket() {
     harness.finish().await;
 }
 
+/// 协议版本不同的手机应用只握手、不取快照，靠推送显示主机的更新进度（`native/mobile` 的
+/// `HostUpdateLink`）。若改成取快照后才下发事件，旧主机就无法从手机更新。
+#[tokio::test]
+async fn update_status_reaches_a_client_that_never_takes_a_snapshot() {
+    use fluxdown_protocol::{AgentEvent, ServiceEvent, UpdatePhase, UpdateStatusDto};
+
+    let harness = TestGateway::new_server_mode("update_only_client", true, false).await;
+    let mut socket = connect_rpc(harness.address().await, "test-official-bearer")
+        .await
+        .expect("official socket");
+    rpc_hello(&mut socket, 1).await;
+    let expected = UpdateStatusDto {
+        phase: UpdatePhase::Downloading,
+        downloaded_bytes: 7,
+        ..UpdateStatusDto::default()
+    };
+    harness
+        .service
+        .events
+        .publish(AgentEvent::UpdateChanged(expected.clone()));
+
+    let received = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let Some(Ok(tokio_tungstenite::tungstenite::Message::Text(text))) = socket.next().await
+            else {
+                panic!("the gateway closed an update-only client");
+            };
+            let notification: fluxdown_protocol::RpcNotification =
+                serde_json::from_str(&text).expect("event notification");
+            let frame: fluxdown_protocol::EventFrame =
+                serde_json::from_value(notification.params.expect("event parameters"))
+                    .expect("event frame");
+            if let ServiceEvent::Agent(AgentEvent::UpdateChanged(status)) = frame.event {
+                return status;
+            }
+        }
+    })
+    .await
+    .expect("the update status must be pushed");
+    assert_eq!(received, expected);
+    harness.finish().await;
+}
+
 #[tokio::test]
 async fn desktop_hello_advertises_task_file_actions_per_connection() {
     let harness = TestGateway::new("desktop_task_files_hello").await;
@@ -4948,12 +4991,36 @@ async fn wait_until<T>(what: &str, mut probe: impl FnMut() -> Option<T>) -> T {
     panic!("timed out waiting for {what}");
 }
 
+/// 配对两端谁先确认。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConfirmOrder {
+    HostFirst,
+    PhoneFirst,
+}
+
 /// 主机展示配对码 → 手机 `pairBegin` → 主机批准 → 手机 `pairFinish`。
 async fn pair_phone(
     host: &TestGateway,
     host_link: &Arc<crate::link::LinkService>,
     phone: &Phone,
     request_control: bool,
+) {
+    pair_phone_in_order(
+        host,
+        host_link,
+        phone,
+        request_control,
+        ConfirmOrder::HostFirst,
+    )
+    .await;
+}
+
+async fn pair_phone_in_order(
+    host: &TestGateway,
+    host_link: &Arc<crate::link::LinkService>,
+    phone: &Phone,
+    request_control: bool,
+    order: ConfirmOrder,
 ) {
     let code = host_link.pairing_code().await.expect("pairing code");
     let address = host.address().await.to_string();
@@ -4969,14 +5036,29 @@ async fn pair_phone(
     })
     .await;
     assert_eq!(request.requests_control, request_control);
+    if order == ConfirmOrder::HostFirst {
+        host_link
+            .approve(&request.session_id, true)
+            .expect("host approves");
+    }
     let finisher = {
         let link = phone.link.clone();
         let token = begin.token.clone();
         tokio::spawn(async move { link.pair_finish(&token, true).await })
     };
-    host_link
-        .approve(&request.session_id, true)
-        .expect("host approves");
+    if order == ConfirmOrder::PhoneFirst {
+        // 手机的确认请求已经在主机上等待决定：此时任何一端都不得出现已配对记录。
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!finisher.is_finished(), "pairFinish must wait for the host");
+        assert!(
+            host.service
+                .events
+                .inspect(|snapshot| snapshot.linked_devices.is_empty())
+        );
+        host_link
+            .approve(&request.session_id, true)
+            .expect("host approves");
+    }
     finisher
         .await
         .expect("pairFinish task")
@@ -5094,6 +5176,35 @@ async fn web_status(address: std::net::SocketAddr, bearer: Option<&str>) -> u16 
         .as_u16()
 }
 
+/// 手机先确认、主机稍后才允许时，手机同样得到可用的控制凭据，且只有一条记录。
+#[tokio::test]
+async fn pairing_confirmed_on_the_phone_first_still_grants_control() {
+    let host = TestGateway::new_server_mode("pair_phone_first", true, false).await;
+    let host_link = start_host_link(&host).await;
+    let phone = Phone::start("phone").await;
+    let address = host.address().await;
+
+    pair_phone_in_order(&host, &host_link, &phone, true, ConfirmOrder::PhoneFirst).await;
+    let credential = phone
+        .link
+        .control_credential(&fingerprint_of(&host_link), None)
+        .await
+        .expect("controlCredential")
+        .token;
+    let mut device = connect_rpc(address, &credential)
+        .await
+        .expect("the device credential opens /rpc");
+    rpc_hello(&mut device, 1).await;
+    assert_eq!(
+        host.service
+            .events
+            .inspect(|snapshot| snapshot.linked_devices.len()),
+        1
+    );
+
+    host.finish().await;
+}
+
 #[tokio::test]
 async fn lan_pairing_grants_a_device_session_that_ends_when_the_host_unpairs() {
     let host = TestGateway::new_server_mode("pair_control_e2e", true, false).await;
@@ -5106,7 +5217,7 @@ async fn lan_pairing_grants_a_device_session_that_ends_when_the_host_unpairs() {
     pair_phone(&host, &host_link, &phone, true).await;
     let credential = phone
         .link
-        .control_credential(&fingerprint_of(&host_link))
+        .control_credential(&fingerprint_of(&host_link), None)
         .await
         .expect("controlCredential")
         .token;
@@ -5162,7 +5273,7 @@ async fn repairing_without_control_cuts_the_old_device_session() {
     pair_phone(&host, &host_link, &phone, true).await;
     let credential = phone
         .link
-        .control_credential(&fingerprint_of(&host_link))
+        .control_credential(&fingerprint_of(&host_link), None)
         .await
         .expect("controlCredential")
         .token;
@@ -5181,7 +5292,7 @@ async fn repairing_without_control_cuts_the_old_device_session() {
     assert!(matches!(
         phone
             .link
-            .control_credential(&fingerprint_of(&host_link))
+            .control_credential(&fingerprint_of(&host_link), None)
             .await,
         Err(crate::link::LinkOpError::Link(
             fluxdown_link::LinkError::NotPaired
@@ -5202,7 +5313,7 @@ async fn plain_pairing_yields_no_usable_rpc_credential() {
     pair_phone(&host, &host_link, &phone, false).await;
     // 手机没有可签发的凭据；就算它用共享的链路密钥手工拼一个，主机也不认（未授权控制）。
     assert!(matches!(
-        phone.link.control_credential(&host_fp).await,
+        phone.link.control_credential(&host_fp, None).await,
         Err(crate::link::LinkOpError::Link(
             fluxdown_link::LinkError::NotPaired
         ))
@@ -5237,7 +5348,7 @@ async fn desktop_host_accepts_device_credentials_but_denies_platform_methods() {
     pair_phone(&host, &host_link, &phone, true).await;
     let credential = phone
         .link
-        .control_credential(&fingerprint_of(&host_link))
+        .control_credential(&fingerprint_of(&host_link), None)
         .await
         .expect("controlCredential")
         .token;

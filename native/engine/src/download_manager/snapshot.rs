@@ -128,8 +128,8 @@ impl DownloadManager {
         delivered
     }
 
-    /// 不自动重试的失败（插件解析失败、解析插件不可用、暂停时没保存成的录制）：状态 4 已写好，
-    /// 补发 `onError` 与 `task.failed`。其余失败由收尾流程通知，不走这里。
+    /// 不自动重试的失败（插件解析失败、解析插件不可用、暂停时没保存成的录制、不能恢复的浏览器
+    /// 任务）：状态 4 已写好，补发 `onError` 与 `task.failed`。其余失败由收尾流程通知，不走这里。
     pub(super) async fn announce_failure(&self, task_id: &str) {
         let task = match self.db.load_task_by_id(task_id).await {
             Ok(Some(task)) if task.status == 4 => task,
@@ -545,7 +545,16 @@ impl DownloadManager {
         // 旧快照回退成「下载中」，见 `Db::lock_event_order`。
         let _order = self.db.lock_event_order().await;
         match self.db.load_all_tasks().await {
-            Ok(tasks) => self.sink.emit(EngineEvent::TasksSnapshot(tasks)),
+            Ok(mut tasks) => {
+                // 暂停先写进库，worker 可能还在写盘或封装录制。停下之后才算暂停，由
+                // `finish_pending_pause` 发最后一帧；提前说停了，手机会收掉让它继续运行的前台服务。
+                for task in &mut tasks {
+                    if task.status == 2 && self.runs.is_stopping(&task.task_id) {
+                        task.status = 1;
+                    }
+                }
+                self.sink.emit(EngineEvent::TasksSnapshot(tasks));
+            }
             Err(e) => log_info!("[manager] send_tasks_snapshot error: {}", e),
         }
     }
