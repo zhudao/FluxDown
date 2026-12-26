@@ -3,19 +3,23 @@
  * 取数、舞台生命周期、站位、引线标注、读纸卡片、终端输入与 30 天回放;3D 引擎(three)与素材动态加载。
  */
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { ArrowLeft, ArrowUpRight, List, Pause, Play, Volume2, VolumeX, X } from "lucide-react";
+import { ArrowLeft, ArrowUpRight, List, ListMusic, Pause, Play, Volume2, VolumeX, X } from "lucide-react";
 import { room } from "@/i18n/messages/room";
 import type { Lang } from "@/i18n/config";
 import { href } from "@/i18n/routing";
 import { withBase } from "@/lib/base";
 import { ROOM_WINDOW_DAYS, roomAt, windowStart, type RoomFrame, type RoomPayload, type RoomTarget } from "@/lib/room";
 import { intlLocale, timeAgo } from "@/components/community/shared";
+import CoffeeOrder from "./CoffeeOrder";
+import MusicDeck, { Bars, toneStyle, useMusic } from "./MusicDeck";
 import RoomPanel from "./RoomPanel";
 import { describe, describeReason, issueMeta } from "./describe";
 import type { CatDoing } from "./engine/cat";
+import type { Music } from "./engine/music";
 import type { Arrangement, ThrowResult } from "./engine/papers";
 import type { SpotName } from "./engine/space";
 import type { Stage } from "./engine/stage";
+import type { PlantState } from "./engine/watering";
 import { commitText, holdKeyboard, inputText, isImeKey, pressKey } from "./typing";
 
 interface Props {
@@ -44,7 +48,7 @@ const SHEET = "(max-width: 680px)";
 const KEYBOARD_MIN = 120;
 
 /** 点了会出卡片(有 GitHub 链接)的东西;其余只在屋里起作用 */
-const LINKED: ReadonlySet<RoomTarget["kind"]> = new Set(["issue", "pr", "person", "runs", "board", "cups", "bin", "release"]);
+const LINKED: ReadonlySet<RoomTarget["kind"]> = new Set(["issue", "pr", "person", "runs", "board", "bin", "release"]);
 
 const DOCK = ["room", "him", "seat", "window", "floor", "shelf", "cat"] as const satisfies readonly SpotName[];
 const ARRANGEMENTS: readonly Arrangement[] = ["scatter", "stack", "storm"];
@@ -90,6 +94,14 @@ export default function RoomApp({ lang, poster, assetBytes, children }: Props) {
   const [selected, setSelected] = useState<RoomTarget | null>(null);
   const [line, setLine] = useState("");
   const [cat, setCat] = useState<CatDoing>("idle");
+  const [plant, setPlant] = useState<PlantState>("thirsty");
+  /** 请他喝咖啡的弹窗;`from` 是被点到的杯子在窗口里的位置 */
+  const [coffee, setCoffee] = useState<{ open: boolean; from: { x: number; y: number } | null }>({ open: false, from: null });
+  /** 随舞台来去的播放器 */
+  const [music, setMusic] = useState<Music | null>(null);
+  const tape = useMusic(music);
+  /** 选歌面板;头一回打开之前为 null,不提前去取封面 */
+  const [deck, setDeck] = useState<{ open: boolean; from: { x: number; y: number } | null } | null>(null);
   const [arrangement, setArrangement] = useState<Arrangement>("scatter");
   const [thrown, setThrown] = useState<ThrowResult | null>(null);
   /** 上次取到数据的时刻 */
@@ -139,6 +151,11 @@ export default function RoomApp({ lang, poster, assetBytes, children }: Props) {
     setSound(on);
     stage.current?.setSound(on);
   }, []);
+  // 声音关着时按了耳机上的播放键:歌已经响了,界面跟上
+  const singing = tape?.playing ?? false;
+  useEffect(() => {
+    if (singing) toggleSound(true);
+  }, [singing, toggleSound]);
   const speak = () => {
     if (!frame) return;
     const lines = t.lines[frame.mood];
@@ -175,6 +192,8 @@ export default function RoomApp({ lang, poster, assetBytes, children }: Props) {
     key: (event) => {
       // 输入法里按 Esc 是取消选字
       if (isImeKey(event)) return;
+      // 弹窗开着时按键都归它,Esc 由浏览器用来关掉它
+      if (coffee.open || deck?.open) return;
       // Esc:先放下手里的东西,再收起抽屉,最后走回屋子中间
       if (event.key === "Escape") {
         // 这一下由浏览器用来收起弹出的选项
@@ -196,7 +215,14 @@ export default function RoomApp({ lang, poster, assetBytes, children }: Props) {
     select: (target) => {
       setHint((previous) => (previous === "look" ? null : previous));
       if (target?.kind === "boombox") {
-        toggleSound(!sound);
+        setSelected(null);
+        setDeck({ open: true, from: stage.current?.locate(target) ?? null });
+        if (!sound) toggleSound(true);
+        return;
+      }
+      if (target?.kind === "cups") {
+        setSelected(null);
+        setCoffee({ open: true, from: stage.current?.locate(target) ?? null });
         return;
       }
       if (target?.kind === "dev") speak();
@@ -223,7 +249,10 @@ export default function RoomApp({ lang, poster, assetBytes, children }: Props) {
     setHover(null);
     setThrown(null);
     setArrangement("scatter");
+    setPlant("thirsty");
     setSound(false);
+    setMusic(null);
+    setDeck(null);
     setAttempt((n) => n + 1);
   };
   const hasData = data !== null;
@@ -253,6 +282,7 @@ export default function RoomApp({ lang, poster, assetBytes, children }: Props) {
             onArrange: setArrangement,
             onSpot: (next) => handlers.current.arrive(next),
             onCat: setCat,
+            onPlant: setPlant,
             onDay: (day) => handlers.current.day(day),
             onAction: (action) => {
               if (action.do === "open") window.open(action.url.startsWith("/") ? href(action.url, lang) : action.url, "_blank", "noopener");
@@ -268,6 +298,7 @@ export default function RoomApp({ lang, poster, assetBytes, children }: Props) {
           return;
         }
         stage.current = created;
+        setMusic(created.music);
         setReady(true);
       })
       .catch((error: unknown) => {
@@ -382,7 +413,8 @@ export default function RoomApp({ lang, poster, assetBytes, children }: Props) {
   const calendar = useMemo(() => new Intl.DateTimeFormat(locale, { timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit" }), [locale]);
   const at = cursor ?? now;
   const stale = cursor === null && checked - now > STALE_MS;
-  const about = selected && frame && data ? describe(selected, frame, data, lang, { line, cat }) : null;
+  const doing = { line, cat, plant, song: tape?.playing ? tape.current.name : null };
+  const about = selected && frame && data ? describe(selected, frame, data, lang, doing) : null;
   const card = selected?.kind === "dev" ? null : about;
   // 回放到它出现之前,或者刚被关掉:东西已经不在屋里,手里也就没有了
   const gone = selected !== null && data !== null && about === null;
@@ -391,7 +423,7 @@ export default function RoomApp({ lang, poster, assetBytes, children }: Props) {
   }, [gone]);
   // 卡片已经写明是什么,引线只留圆点标出是哪一个
   const carded = card !== null && selected !== null && pinned !== null && targetKey(selected) === targetKey(pinned);
-  const tag = pinned && frame && data && (thrown || !carded) ? describe(pinned, frame, data, lang, { line, cat }) : null;
+  const tag = pinned && frame && data && (thrown || !carded) ? describe(pinned, frame, data, lang, doing) : null;
   const loaded = Math.min(1, received / assetBytes);
   const percent = Math.floor(loaded * 100);
   const phase = !data ? "repo" : loaded < 1 ? "assets" : "shaders";
@@ -458,6 +490,23 @@ export default function RoomApp({ lang, poster, assetBytes, children }: Props) {
           <div className="room-tools">
             {ready && (
               <>
+                {tape && (
+                  <button
+                    type="button"
+                    className="room-tool room-tool-text room-song"
+                    style={toneStyle(tape)}
+                    aria-haspopup="dialog"
+                    aria-label={tape.playing ? `${t.music.title}: ${tape.current.name}` : t.music.title}
+                    title={t.music.title}
+                    onClick={(event) => {
+                      const { left, top, width, height } = event.currentTarget.getBoundingClientRect();
+                      setDeck({ open: true, from: { x: left + width / 2, y: top + height / 2 } });
+                    }}
+                  >
+                    {tape.playing ? <Bars moving={!paused} /> : <ListMusic size={16} strokeWidth={1.6} aria-hidden />}
+                    {tape.playing && <span>{tape.current.name}</span>}
+                  </button>
+                )}
                 <button type="button" className="room-tool" aria-pressed={sound} onClick={() => toggleSound(!sound)} aria-label={t.controls.sound} title={t.controls.sound}>
                   {sound ? <Volume2 size={16} strokeWidth={1.6} aria-hidden /> : <VolumeX size={16} strokeWidth={1.6} aria-hidden />}
                 </button>
@@ -646,6 +695,40 @@ export default function RoomApp({ lang, poster, assetBytes, children }: Props) {
         )}
       </div>
 
+      {data && frame && (
+        <CoffeeOrder
+          lang={lang}
+          open={coffee.open}
+          from={coffee.from}
+          still={paused}
+          commits={frame.commitsToday}
+          commitsUrl={`${data.repo.url}/commits`}
+          onClose={(paid) => {
+            setCoffee((previous) => ({ ...previous, open: false }));
+            canvas.current?.focus({ preventScroll: true });
+            if (!paid) return;
+            // 喝到咖啡,抬头道声谢
+            stage.current?.greet();
+            setLine(t.coffee.said);
+            setSelected({ kind: "dev" });
+          }}
+        />
+      )}
+      {music && tape && deck && (
+        <MusicDeck
+          lang={lang}
+          music={music}
+          state={tape}
+          open={deck.open}
+          from={deck.from}
+          still={paused}
+          onPlay={() => {
+            if (sound) music.play();
+            else toggleSound(true);
+          }}
+          onClose={() => setDeck((previous) => previous && { ...previous, open: false })}
+        />
+      )}
       {panel && data && frame && <RoomPanel lang={lang} data={data} frame={frame} onPoint={setHover} onVisit={ready ? visit : null} onClose={closePanel} />}
     </div>
   );

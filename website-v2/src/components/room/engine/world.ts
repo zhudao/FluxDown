@@ -17,14 +17,17 @@ import { Boxes, PHOTOS, Props } from "./props";
 import { Swing } from "./swing";
 import { Screens } from "./screens";
 import { BLOBS, createShared } from "./shading";
+import { Boombox } from "./boombox";
 import { Sound } from "./sound";
 import { BASKET, BOARD, CHAIR, CLOCK, DESK, LAMP_BULB, MONITOR, PC, PENDANT, ROOM, WINDOW, isFree } from "./space";
 import { Terminal, type OutsideAction, type RoomAction } from "./terminal";
 import { WindowView } from "./window";
+import { Watering, type PlantState } from "./watering";
 
 export interface WorldEvents {
   onThrow(result: ThrowResult): void;
   onAction(action: OutsideAction): void;
+  onPlant(state: PlantState): void;
   /** 纸的摆法变了:按钮与终端命令都会改 */
   onArrange(arrangement: Arrangement): void;
 }
@@ -65,6 +68,8 @@ const CHAIR_PARTS: readonly Box3[] = [
   box(CHAIR.x - 0.29, CHAIR.seat - 0.1, CHAIR.z - 0.24, CHAIR.x + 0.29, CHAIR.seat + 0.03, CHAIR.z + 0.3),
   box(CHAIR.x - 0.24, CHAIR.seat + 0.03, CHAIR.z + 0.19, CHAIR.x + 0.24, 1.13, CHAIR.z + 0.42),
 ];
+/** 坐着的他连椅背的大致外形:隔着他点不到桌上的杯子 */
+const SITTER = box(CHAIR.x - 0.3, 0.4, CHAIR.z - 0.3, CHAIR.x + 0.3, 1.36, CHAIR.z + 0.3);
 /** 离他的头比这更近(米)就藏起头和上身,否则会从里面看见它们 */
 const INSIDE_HEAD = 0.45;
 
@@ -80,11 +85,15 @@ export class World {
   readonly terminal: Terminal;
   readonly screens: Screens;
   readonly sound = new Sound();
+  private readonly boombox = new Boombox();
   readonly lighting: Lighting;
   readonly post: Post;
   private readonly props: Props;
   private readonly interior: Interior;
   private readonly leafSway = new Swing(5.2, 1.3);
+  private readonly watering: Watering;
+  /** 最近指着的是哪只咖啡杯 */
+  private cup = 0;
   private readonly solids: readonly (readonly [Fixed, Box3])[];
   private readonly curtains = [box(0, 0, 0, 0, 0, 0), box(0, 0, 0, 0, 0, 0)];
   /** 访客手动开关过的灯;他换状态时作废 */
@@ -122,7 +131,8 @@ export class World {
   ) {
     const { shared, scene } = this;
     this.post = new Post(renderer, quality.samples, 2.1);
-    this.interior = buildInterior(assets, shared, this.leafSway);
+    this.watering = new Watering(shared, events.onPlant);
+    this.interior = buildInterior(assets, shared, this.leafSway, this.watering);
     this.lighting = new Lighting(renderer, scene, shared, quality.shadow);
     this.view = new WindowView(assets.city, this.interior.curtains, assets.tiles.curtain, shared);
     this.dev = new Person(assets, shared, this.interior.chair);
@@ -145,7 +155,8 @@ export class World {
       this.screens.keystroke();
       this.sound.key();
     };
-    scene.add(this.interior.root, ...this.view.group, this.dev.root, this.cat.root, this.papers.mesh, this.boxes.group, this.board.mesh, this.props.group);
+    scene.add(this.interior.root, ...this.view.group, this.dev.root, this.cat.root, this.papers.mesh, this.boxes.group, this.board.mesh, this.props.group, this.watering.group);
+    scene.add(this.boombox.group);
     // 除台灯外的部件不会移动
     this.interior.root.matrixAutoUpdate = false;
 
@@ -280,6 +291,18 @@ export class World {
     if (free && from.distanceTo(this.dev.head) > 1.6) this.dev.play("wave");
   }
 
+  /** 给植物浇水。`eye`:浇水时访客的眼睛;`wait`:还要几秒才走到跟前。 */
+  water(eye: Vector3, wait: number, still: boolean): void {
+    this.leafSway.nudge();
+    if (this.watering.start(eye, wait, still)) this.sound.pour(wait + 1.1, 2.4);
+  }
+
+  /** 点了咖啡杯:杯子蹦一下,热气旺起来。 */
+  serve(): void {
+    this.props.serve(this.cup);
+    this.sound.clink();
+  }
+
   /** 跟猫打招呼:叫一声,或者翻个肚皮。 */
   greetCat(): void {
     if (this.cat.greet(this.eye) === "meow") this.sound.meow();
@@ -384,7 +407,13 @@ export class World {
     for (const [bone, radius] of this.cat.body) sphere(bone.getWorldPosition(this.point), radius + 0.05, { kind: "cat" });
     for (const [n] of this.boxes.items) if (this.boxes.anchor(n, this.point)) sphere(this.point, 0.13, { kind: "pr", n });
     for (let i = 0; i < this.props.people; i++) sphere(this.props.photoAt(i, this.point), PHOTOS.dx * 0.48, { kind: "person", n: i });
-    if (this.props.cupTotal > 0) sphere(this.point.set(-0.36, DESK.y + 0.05, -1.62), 0.07, { kind: "cups" });
+    const behind = !this.seated && ray.intersectBox(SITTER, hit) ? hit.distanceTo(ray.origin) : Number.POSITIVE_INFINITY;
+    for (let i = 0; i < this.props.cupTotal; i++) {
+      if (this.props.cupAt(i, this.point).distanceTo(ray.origin) > behind) continue;
+      const before = nearest;
+      sphere(this.point, 0.07, { kind: "cups" });
+      if (nearest < before) this.cup = i;
+    }
     const paper = this.papers.pick(ray);
     if (paper) consider({ kind: "issue", n: paper.n }, paper.distance);
     return best;
@@ -410,7 +439,7 @@ export class World {
         this.cat.body[2][0].getWorldPosition(out).y += 0.12;
         return true;
       case "cups":
-        out.set(-0.36, DESK.y + 0.13, -1.62);
+        this.props.cupAt(this.cup, out).y += 0.08;
         return true;
       case "curtain":
         out.set(-2.2, 1.6, WINDOW.z0 - 0.2);
@@ -467,6 +496,7 @@ export class World {
     this.eye.copy(camera.position);
     this.reveal(still);
     this.leafSway.update(dt, still);
+    this.watering.update(dt, still);
     if (this.devLook) this.dev.notify(this.devLook, 0.4);
     this.dev.update(dt, still, this.seated);
     const headShown = this.eye.distanceTo(this.dev.head) > INSIDE_HEAD;
@@ -478,6 +508,11 @@ export class World {
     this.cat.update(dt, camera.position, still, this.legs);
     if (!this.dev.phoneLight(this.lighting.screen)) this.lighting.aimScreen();
     this.lighting.update(dt, still);
+    const { music } = this.sound;
+    music.spectrum.update(dt, still);
+    // 灯带跟着鼓点亮一下
+    shared.uStrip.value.multiplyScalar(1 + music.spectrum.beat * 0.45);
+    this.boombox.update(dt, still, music, camera);
 
     this.obstacles = [
       { at: this.dev.head, r: 0.15, result: "hit" },
@@ -512,7 +547,7 @@ export class World {
     this.shadowClock += 1;
     renderer.shadowMap.autoUpdate = false;
     renderer.shadowMap.needsUpdate = this.shadowClock % this.quality.shadowEvery === 0;
-    lighting.capture([this.dev.root, this.cat.root, this.interior.chair, this.papers.mesh, ...props.hiddenFromProbe]);
+    lighting.capture([this.dev.root, this.cat.root, this.interior.chair, this.papers.mesh, this.watering.group, this.boombox.group, ...props.hiddenFromProbe]);
     this.post.render(this.scene, camera, this.time);
   }
 
@@ -529,11 +564,13 @@ export class World {
     this.boxes.dispose();
     this.board.dispose();
     this.props.dispose();
+    this.watering.dispose();
     this.screens.dispose();
     this.view.dispose();
     this.lighting.dispose();
     this.post.dispose();
     this.sound.dispose();
+    this.boombox.dispose();
     this.interior.root.traverse((object) => {
       if (object instanceof Mesh) object.geometry.dispose();
     });
