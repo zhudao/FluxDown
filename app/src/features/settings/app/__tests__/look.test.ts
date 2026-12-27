@@ -8,7 +8,7 @@ describe("外观", () => {
     const shell = await openSettings({ page: "appearance" });
     const { app, fake } = shell;
     const values = () => fake.core().snapshot.preferences.values;
-    await app.press("暗色");
+    await app.press("深色");
     await app.waitUntil(() => values()["appearance.theme_mode"] === "dark");
     await app.press("id:accent-green");
     await app.waitUntil(() => values()["appearance.color_scheme"] === "green");
@@ -24,7 +24,7 @@ describe("外观", () => {
     };
     const reasons = () => app.texts().filter((text) => text === "操作失败，请重试。").length;
     fake.fail("agent.preferences.patch", new BridgeError("internal", "disk full"), Infinity);
-    await app.press("暗色");
+    await app.press("深色");
     await app.waitUntil(() => reasons() === 1);
     await app.press("id:accent-green");
     await app.waitUntil(() => reasons() === 2);
@@ -81,7 +81,7 @@ describe("外观", () => {
   });
 
   test("速度单位只存在本机，界面上的单位随大小单位变化", async () => {
-    const shell = await openSettings({ page: "appearance" });
+    const shell = await openSettings({ page: "general" });
     const { app, fake, until } = shell;
     await app.press("Mbps");
     await app.waitUntil(() => savedPrefs(shell)["mobile.speed_unit"] === "bits");
