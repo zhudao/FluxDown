@@ -4,6 +4,9 @@
 import type { RpcCall } from '../call';
 import { METHOD } from '../protocol';
 import type {
+  SubscriptionCredentialParams,
+  SubscriptionCredentialResult,
+  SubscriptionFolder,
   AssistantAskParams,
   AssistantAskResult,
   AssistantClearedSessions,
@@ -38,6 +41,11 @@ import type {
   CloudNotifyTelegramBindStatusDto,
   CloudNotifyTelegramBindStatusParams,
   CloudNotifyTestResult,
+  CommunityFilesDto,
+  CommunityLimitsParams,
+  CommunityReportParams,
+  CommunitySharingParams,
+  CommunityStateDto,
   AgentLoginResult,
   AgentSessionDto,
   CaptureCreateGroupParams,
@@ -73,6 +81,9 @@ import type {
   DeviceRenameParams,
   DiagnosticRepairParams,
   DiagnosticsReportDto,
+  DownloadDiagnosticCheck,
+  DownloadDiagnosticPlan,
+  DownloadDiagnosticReport,
   GatewayPatchParams,
   GatewayRevealTokenResult,
   GatewayStatusDto,
@@ -351,6 +362,23 @@ const capture = (call: RpcCall) => ({
     call<CreateGroupResponse>(METHOD.AGENT_CAPTURE_CREATE_GROUP, params),
 });
 
+const downloadDiagnostics = (call: RpcCall) => ({
+  snapshot: (params: { taskId?: string }) =>
+    call<DownloadDiagnosticReport>(METHOD.AGENT_DOWNLOAD_DIAGNOSTICS_SNAPSHOT, params),
+  plan: (params: { reportId: string; checks: DownloadDiagnosticCheck[] }) =>
+    call<DownloadDiagnosticPlan>(METHOD.AGENT_DOWNLOAD_DIAGNOSTICS_PLAN, params),
+  run: (params: { ticket: string }) =>
+    call<DownloadDiagnosticReport>(METHOD.AGENT_DOWNLOAD_DIAGNOSTICS_RUN, params, { timeoutMs: 30_000 }),
+  cancel: (params: { ticket: string }) =>
+    call<null>(METHOD.AGENT_DOWNLOAD_DIAGNOSTICS_CANCEL, params),
+});
+
+const subscription = (call: RpcCall) => ({
+  folders: () => call<{ folders: SubscriptionFolder[]; remoteDirectories?: boolean }>(METHOD.AGENT_SUBSCRIPTION_FOLDERS, {}),
+  credential: (params: SubscriptionCredentialParams) =>
+    call<SubscriptionCredentialResult>(METHOD.AGENT_SUBSCRIPTION_CREDENTIAL, params),
+});
+
 const diagnostics = (call: RpcCall) => ({
   run: () =>
     call<DiagnosticsReportDto>(METHOD.AGENT_DIAGNOSTICS_RUN, undefined, {
@@ -405,6 +433,16 @@ const cloudNotify = (call: RpcCall) => ({
     call<OkResult>(METHOD.AGENT_CLOUD_NOTIFY_VERIFY_EMAIL, params),
 });
 
+/** 社区加速：仅当 hello 带 `agent.community` 能力时可用。 */
+const community = (call: RpcCall) => ({
+  get: () => call<CommunityStateDto>(METHOD.AGENT_COMMUNITY_GET),
+  files: () => call<CommunityFilesDto>(METHOD.AGENT_COMMUNITY_FILES),
+  report: (params: CommunityReportParams) => call<unknown>(METHOD.AGENT_COMMUNITY_REPORT, params),
+  refresh: () => call<CommunityStateDto>(METHOD.AGENT_COMMUNITY_REFRESH),
+  setSharing: (params: CommunitySharingParams) => call<CommunityStateDto>(METHOD.AGENT_COMMUNITY_SET_SHARING, params),
+  setLimits: (params: CommunityLimitsParams) => call<CommunityStateDto>(METHOD.AGENT_COMMUNITY_SET_LIMITS, params),
+});
+
 /** AI 助手（FluxCloud 代理的模型对话）：执行经 `assistantChanged` 推送，历史会话按需从云端读取。 */
 const assistant = (call: RpcCall) => ({
   /** 读本机缓存；配置过期时 agent 后台刷新并经 `assistantChanged` 推送。 */
@@ -448,6 +486,7 @@ const platform = (call: RpcCall) => ({
 });
 
 export const createAgentMethods = (call: RpcCall) => ({
+  subscription: subscription(call),
   session: session(call),
   auth: auth(call),
   profile: profile(call),
@@ -463,10 +502,12 @@ export const createAgentMethods = (call: RpcCall) => ({
   pluginFavorite: pluginFavorite(call),
   privatePlugin: privatePlugin(call),
   capture: capture(call),
+  downloadDiagnostics: downloadDiagnostics(call),
   diagnostics: diagnostics(call),
   update: update(call),
   power: power(call),
   cloudNotify: cloudNotify(call),
+  community: community(call),
   assistant: assistant(call),
   platform: platform(call),
 });

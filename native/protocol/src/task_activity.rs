@@ -16,7 +16,7 @@ pub struct TaskSegmentDto {
 
 /// 任务按加速来源累计的已写入字节：跨运行累加，重下 / 清盘时随进度一并复位。
 ///
-/// 只记录源站主链路之外的路径；源站字节 = `downloaded_bytes` − 三者之和
+/// 只记录源站主链路之外的路径；源站字节 = `downloaded_bytes` − 各项之和
 /// （BT / ED2K 等 P2P 协议由客户端按协议整体归入 P2P）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
@@ -31,6 +31,9 @@ pub struct TaskSourceBytesDto {
     /// 多网卡聚合挂入的额外网卡链路。
     #[serde(default)]
     pub nic_bytes: i64,
+    /// 社区加速：其他用户的设备。
+    #[serde(default)]
+    pub peer_bytes: i64,
 }
 
 /// HLS 点播媒体分片计数（视频与独立音轨合计）。
@@ -55,6 +58,20 @@ pub struct TaskRuntimeDto {
     pub active_transfers: Option<u32>,
     pub connected_peers: Option<u32>,
     pub parallelism_limit: Option<u32>,
+    /// Three complete contiguous windows, oldest first, in bytes/s.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_rates: Option<[u64; 3]>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub diagnostic_received: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub diagnostic_write_stalled: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub diagnostic_no_progress: bool,
+    #[serde(default)]
+    pub diagnostic_near_limit_bps: u64,
+    /// Bound limiter, not scheduling queue. Empty means global; absent on older hosts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_limiter_queue_id: Option<String>,
     pub total_bytes: i64,
     pub segments: Vec<TaskSegmentDto>,
     /// 与字节区间分段无关；直播与旧主机不提供。

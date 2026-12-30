@@ -218,10 +218,18 @@ async fn run_agent(
         .map(daemon_socket_address)
         .transpose()?;
     // 演示模式：把生效的演示 URL 交给 daemon（内置演示 URL 依赖本进程实际监听端口）。
-    let daemon_env = server_config
+    let mut daemon_env = server_config
         .and_then(|config| config.effective_demo_url(bound))
         .map(|url| vec![("FLUXDOWN_DEMO_URL".to_owned(), url)])
         .unwrap_or_default();
+    let publish_categories = (cfg!(target_os = "macos") && server.is_none())
+        || (cfg!(target_os = "linux") && server.is_some());
+    if publish_categories {
+        daemon_env.push((
+            crate::rss_category::BOOTSTRAP_ENV.to_owned(),
+            "1".to_owned(),
+        ));
+    }
     let daemon_stderr_log =
         crate::log_export::agent_log_dir(&paths.agent_data_dir).join("fluxdownd.stderr.log");
     let supervisor = Arc::new(
@@ -260,6 +268,13 @@ async fn run_agent(
         ..AgentSnapshot::default()
     };
     let events = AgentEventHub::new(initial);
+    let category_task = publish_categories.then(|| {
+        tokio::spawn(crate::rss_category::run(
+            events.clone(),
+            daemon.clone(),
+            cancel.clone(),
+        ))
+    });
     let lifecycle = Arc::new(
         Lifecycle::new(
             cancel.clone(),
@@ -344,6 +359,7 @@ async fn run_agent(
         None => effects,
     };
     let effects = effects.with_quiet_batches(shell.quiet_batches());
+    let downloading = effects.downloading();
     let effects_task = tokio::spawn(effects.run(cancel.clone()));
 
     let shared_state = Arc::new(tokio::sync::Mutex::new(state));
@@ -543,8 +559,24 @@ async fn run_agent(
         store.clone(),
     ));
     let offline_task = tokio::spawn(offline.clone().run(cancel.clone()));
+    let community = cfg!(feature = "community").then(|| {
+        Arc::new(crate::community::CommunityService::new(
+            cloud_api.clone(),
+            shared_state.clone(),
+            store.clone(),
+        ))
+    });
+    let community_task = tokio::spawn({
+        let (community, daemon, cancel) =
+            (community.clone(), daemon.as_ref().clone(), cancel.clone());
+        async move {
+            if let Some(community) = community {
+                community.run(daemon, downloading, cancel).await;
+            }
+        }
+    });
     let cloud = Arc::new(cloud_api);
-    let gateway = GatewayService::new(
+    let mut gateway = GatewayService::new(
         daemon.clone(),
         events.clone(),
         auth,
@@ -573,6 +605,9 @@ async fn run_agent(
     .with_link(link.clone())
     .with_assistant(assistant.clone())
     .with_offline(offline);
+    if let Some(community) = community {
+        gateway = gateway.with_community(community);
+    }
     let gateway_service = Arc::new(gateway);
     // 助手的本机工具经网关调用 daemon / agent；账号登出 / 切换时由它的后台循环清空状态。
     assistant.attach_tools(gateway_service.clone());
@@ -655,6 +690,7 @@ async fn run_agent(
         blobs.clone(),
         link.clone(),
         server_config.and_then(|config| config.language.clone()),
+        server_config.is_some(),
     ));
     // 启动环节到此全部完成：之后的失败属于运行期，删除上一次的启动失败记录。
     if let Some(report) = report {
@@ -703,6 +739,7 @@ async fn run_agent(
         ("BT guard", bt_guard_task),
         ("cloud notify", notify_task),
         ("offline downloads", offline_task),
+        ("community", community_task),
         ("assistant", assistant_task),
         ("cloud sync", sync_task),
         ("remote tasks", remote_task),
@@ -714,7 +751,10 @@ async fn run_agent(
         ("power", power_task),
         ("game mode", game_mode_task),
         ("shell", shell_task),
-    ] {
+    ]
+    .into_iter()
+    .chain(category_task.map(|task| ("RSS category publisher", task)))
+    {
         match handle.await {
             Ok(()) => {}
             Err(error) if error.is_cancelled() => {

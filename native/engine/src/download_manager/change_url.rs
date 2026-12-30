@@ -192,41 +192,34 @@ impl DownloadManager {
         let proxy = if !proxy_url.is_empty() {
             // `.resolve()`：把 system:// 哨兵（System 模式）现场具体化为
             // Manual/直连，使 FTP 直读 host/port 与 CDN 门槛判定一致生效。
-            ProxyConfig::from_proxy_url(proxy_url).resolve()
+            let proxy = ProxyConfig::from_proxy_url(proxy_url).resolve();
+            if proxy.is_active() && proxy.to_proxy_url().is_none() {
+                return Err(crate::error::DownloadError::Other(
+                    "the proxy set for this task has no host or port".to_owned(),
+                ));
+            }
+            proxy
         } else if let Some(p) = auto_override {
             p
         } else {
             self.proxy_config.resolve()
         };
         let route = static_route(&proxy);
-        let egress = match crate::client_cache::get(
+        // 构建失败必须报错：改用全局 client 会让请求带着 Cookie 从别的出口发出。
+        let client = crate::client_cache::get(
             &proxy,
             resolved_ua,
             ignore_tls_errors,
             crate::tls::HttpVersion::Http1,
-        ) {
-            Ok(client) => TaskEgress {
-                client,
-                proxy,
-                route,
-                auto_ctx,
-                router,
-                pac,
-            },
-            Err(e) => {
-                log_info!("[manager] failed to build per-task client: {}", e);
-                // 构建失败降级为全局直连 client，不声明代理出口。
-                TaskEgress {
-                    client: self.client.clone(),
-                    proxy: self.proxy_config.resolve(),
-                    route: "",
-                    auto_ctx: None,
-                    router,
-                    pac,
-                }
-            }
-        };
-        Ok(egress)
+        )?;
+        Ok(TaskEgress {
+            client,
+            proxy,
+            route,
+            auto_ctx,
+            router,
+            pac,
+        })
     }
 
     /// 更换任务下载源地址。HTTP 只在实际数据响应证实同一版本时复用断点；
@@ -275,6 +268,20 @@ impl DownloadManager {
             Ok(None) => return Err("not-found".to_string()),
             Err(e) => return Err(format!("db: {e}")),
         };
+        if crate::url_kind::remote_url(&t.url)
+            || crate::url_kind::remote_url(new_url)
+            || (crate::url_kind::is_ftp_url(&t.url)
+                && sqlx::query_scalar::<_, String>(
+                    "SELECT task_id FROM subscription_tasks WHERE task_id=$1",
+                )
+                .bind(task_id)
+                .fetch_optional(self.db.pool())
+                .await
+                .map_err(|e| format!("db: {e}"))?
+                .is_some())
+        {
+            return Err("credential-origin-mismatch".into());
+        }
         // status 1/5 而不在 active_tasks 属异常残留，与 rename_task 同款守卫。
         if t.status == 1 || t.status == 5 {
             return Err("task-active".to_string());
@@ -440,6 +447,7 @@ impl DownloadManager {
         self.forget(task_id);
         // 换上的是普通链接（库里的非 GET 方法已随换源清空）：旧表单事务不再适用。
         self.replayable_requests.remove(task_id);
+        self.hls_sessions.remove(task_id);
         self.queue.pending.reload_on_start(task_id);
         log_info!(
             "[manager] change_task_url {}: '{}' -> '{}'",

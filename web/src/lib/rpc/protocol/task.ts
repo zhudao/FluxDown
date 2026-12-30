@@ -95,11 +95,13 @@ export const SEEDING_STATUS = {
 export const SEED_LIMIT_INHERIT = -2; // 跟随全局
 export const SEED_LIMIT_UNLIMITED = -1; // 不限制（0 也视同不限制）
 
-/** 加速路径累计字节（仅 CDN 多节点 / Auto 代理候选 / 多网卡；源站字节 = 已下载 − 三者之和）。 */
+/** 加速路径累计字节（CDN 多节点 / Auto 代理候选 / 多网卡 / 社区；源站字节 = 已下载 − 各项之和）。 */
 export interface TaskSourceBytesDto {
   cdnBytes: number;
   proxyBytes: number;
   nicBytes: number;
+  /** 社区加速：其他用户的设备；旧主机不发送。 */
+  peerBytes?: number;
 }
 
 /** 任务信息。 */
@@ -215,6 +217,14 @@ export interface TaskRuntimeDto {
   activeTransfers: number | null;
   connectedPeers: number | null;
   parallelismLimit: number | null;
+  /** 主机提供的三个完整连续窗口，按从旧到新排列，单位 B/s。旧主机缺省，布尔量默认 false，限速默认 0。 */
+  diagnosticRates?: [number, number, number] | null;
+  diagnosticReceived?: boolean;
+  diagnosticWriteStalled?: boolean;
+  diagnosticNoProgress?: boolean;
+  diagnosticNearLimitBps?: number;
+  /** 实际限速器绑定；空串只跟随全局，null/缺省回退任务当前队列。 */
+  diagnosticLimiterQueueId?: string | null;
   totalBytes: number;
   segments: TaskSegmentDto[];
   /** HLS 点播媒体分片计数；直播与旧主机不提供。 */

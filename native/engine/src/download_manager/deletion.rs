@@ -832,6 +832,7 @@ impl DownloadManager {
         self.forget_startup_resume(task_id).await;
         self.checksum_preludes.remove(task_id);
         self.replayable_requests.remove(task_id);
+        self.hls_sessions.remove(task_id);
         self.browser_hosted_tasks.remove(task_id);
         self.scheduled_tasks.remove(task_id);
         #[cfg(feature = "plugins")]
@@ -1007,7 +1008,7 @@ impl DownloadManager {
         if self.has_owner(task_id) {
             return;
         }
-        self.limits.release_task(task_id);
+        self.release_limiter(task_id);
         if self.park_ownerless_row(task_id).await {
             self.sync_queue_occupancy();
         }
@@ -1173,11 +1174,12 @@ impl DownloadManager {
         // 删除可能失败并留下暂停的任务，重启不得把它拉起来。
         self.forget_startup_resume(task_id).await;
         let deadline = tokio::time::Instant::now() + DELETE_HANDLE_WAIT;
-        if let Some(mut handle) = self.runs.discard(task_id)
-            && wait_for_download_exit(&mut handle, deadline, "wait for deleted download").await
-        {
-            self.runs.restore_worker(task_id, handle);
-            unfinished = true;
+        if let Some(mut handle) = self.runs.discard(task_id) {
+            let wait = wait_for_download_exit(&mut handle, deadline, "wait for deleted download");
+            if self.receipts.collect_while(wait).await {
+                self.runs.restore_worker(task_id, handle);
+                unfinished = true;
+            }
         }
         if !unfinished {
             match self.settle_stopped_workers(&[task_id], deadline).await {
@@ -1749,7 +1751,7 @@ impl DownloadManager {
                     match self.db.load_task_by_id(task_id).await {
                         Ok(Some(task)) if matches!(task.status, 0 | 1 | 5) => {
                             Box::pin(self.pause_task_inner(task_id, false, false, false)).await;
-                            self.limits.release_task(task_id);
+                            self.release_limiter(task_id);
                         }
                         Ok(_) => {}
                         Err(error) => crate::logger::report_error(
@@ -1785,6 +1787,18 @@ impl DownloadManager {
         let mut files_in_use = false;
         let check_moves = publication.is_some() && db.moving_outputs.has_live_paths();
         let mut undeleted = Vec::new();
+        // 种子目录里可能有同批任务的文件。并发删同一处，Windows 上会互相拒绝访问；
+        // 里面的任务没删成时，整个目录也不能删。
+        let nested_dirs: HashMap<String, PathBuf> =
+            if plans.values().any(|files| files.is_bt && files.owns_final) {
+                plans
+                    .iter()
+                    .map(|(id, files)| (id.clone(), PathBuf::from(&files.save_dir)))
+                    .collect()
+            } else {
+                HashMap::new()
+            };
+        let mut containers = Vec::new();
         for task_id in task_ids {
             // A task may have completed while its worker wound down.
             if mode == BatchDeleteMode::Unfinished && !plans.contains_key(task_id) {
@@ -1825,13 +1839,51 @@ impl DownloadManager {
                 bt_session: self.bt_session.clone(),
                 file_permits: Arc::clone(&file_permits),
             };
-            workers.push((task_id, tokio::spawn(run_delete_cleanup(job))));
+            let container = job
+                .files
+                .as_ref()
+                .filter(|files| {
+                    files.is_bt && files.owns_final && files.mode != BatchDeleteMode::Records
+                })
+                .map(|files| Path::new(&files.save_dir).join(&files.file_name))
+                .filter(|path| nested_dirs.values().any(|dir| dir.starts_with(path)));
+            match container {
+                Some(path) => containers.push((task_id, path, job)),
+                None => workers.push((task_id, tokio::spawn(run_delete_cleanup(job)))),
+            }
+        }
+
+        let mut results = Vec::with_capacity(workers.len() + containers.len());
+        for (task_id, worker) in workers {
+            results.push((task_id, worker.await));
+        }
+        // 由深到浅：里层的种子目录先删。
+        containers.sort_by_key(|(_, path, _)| std::cmp::Reverse(path.components().count()));
+        for (task_id, path, mut job) in containers {
+            let kept_inside = undeleted
+                .iter()
+                .copied()
+                .chain(
+                    results
+                        .iter()
+                        .filter(|(_, result)| !matches!(result, Ok(Ok(_))))
+                        .map(|(id, _)| *id),
+                )
+                .any(|id| {
+                    nested_dirs
+                        .get(id.as_str())
+                        .is_some_and(|dir| dir.starts_with(&path))
+                });
+            if let Some(files) = &mut job.files {
+                files.holds_other_tasks |= kept_inside;
+            }
+            results.push((task_id, tokio::spawn(run_delete_cleanup(job)).await));
         }
 
         let mut deferred = HashMap::new();
-        let mut deleted = Vec::with_capacity(workers.len());
-        for (task_id, worker) in workers {
-            match worker.await {
+        let mut deleted = Vec::with_capacity(results.len());
+        for (task_id, result) in results {
+            match result {
                 Ok(Ok(outputs)) => {
                     deleted.push(task_id.clone());
                     if let Some(outputs) = outputs {
@@ -2291,6 +2343,10 @@ impl DownloadManager {
             }
         };
         // DB 已把任务迁到主队列；调度缓存和事件流必须在同一操作内跟进。
+        self.db
+            .speed_history_live()
+            .contexts_changed(moved_ids.iter().map(String::as_str))
+            .await;
         self.runs.reassign_queue(&queue_id, MAIN_QUEUE_ID);
         self.queue.pending.reassign_queue(&queue_id, MAIN_QUEUE_ID);
         self.retry.reassign_queue(&queue_id, MAIN_QUEUE_ID);

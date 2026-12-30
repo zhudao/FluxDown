@@ -91,6 +91,19 @@ AI 助手对话（用户 2026-11-28 决定）：用户主动提问时发给 Flux
 
 CDN 加速网络（用户 2026-11-30 决定，遥测红线第二个例外）：config `cdn_crowd_enabled` 默认开、设备本地、设置可关；直连 HTTPS（无代理、未忽略 TLS）下载上报 `(host, 节点 IP, connect_ms, 吞吐, ok, IP 来源标签, 路径角色 sys/node/hint)`（路径角色用户 2026-12-03 批准，供 FluxCloud 统计加速收益），不含 URL path/query/文件名/账号；查推荐节点会把域名发给 FluxCloud（未登录可查，上报须登录）；关闭即停采样 / 上报 / 查询并清空待上报数据；官网隐私政策 `#cdn-network` 披露。
 
+### 社区加速
+
+社区加速（FluxLink，用户 2026-12-29 决定）：
+- 「加速我的下载」由 FluxCloud 按账号权益（会员 `p2pAcceleration`，或共享换取，换取倍率 `exchangePercent` 后台可调）决定，用户不能自行开关，首次使用也不弹说明；「帮助其他用户」默认关，按账号保存同意，换账号后默认关，不参加云同步。
+- 只做直连，不部署中继。不知道用户的上行带宽，因此不按百分比限速：上传自动让路，另有默认总速 2 MB/s、每日 10 GB 的上限。
+- 查询把公开下载的地址、大小与 ETag 发给 FluxCloud。私有地址、带凭据或疑似一次性的地址、经代理的下载不查询也不上报；上报的文件名取自源站地址，不用本机文件名。
+- 贡献按 UTC+8 自然月统计，每月 1 日重新计，账户页显示本月与上月。
+- 上传速度与每日上传量只由用户决定（可选不限），FluxCloud 不下发上限；它仍可设暂停条件、时段与会话数，以及多快才算「正在共享」。
+- 社区数据与源站不一致时（含人工核验过的文件）丢弃社区数据、改从源站下完，并上报 FluxCloud；同一记录被足够多账号报告后自动冻结（`mismatchFreezeAccounts`，后台可调）。
+- 用到社区的下载与每次对端连接都上报结果，用来改进调度；官网隐私政策 `#community` 已披露，改上报内容须同改它。
+
+实现见 `hosts-and-api.md` 社区加速条。
+
 ### 主题市场
 
 主题市场（用户 2026-11-30 决定）：主题集中由 FluxCloud 管控，取代 GitHub 仓 `fluxdown-themes`（旧主题经后台一次性导入）；客户端分享先待审、管理员批准后才公开；浏览 / 安装免登录，分享须登录；本次客户端 UI 只做 GPUI。细则见 `clients.md` 云端主题市场条。
@@ -105,9 +118,25 @@ CDN 加速网络（用户 2026-11-30 决定，遥测红线第二个例外）：c
 
 ### Rust 安全
 
-Rust 默认安全：`unsafe`（块 / fn / impl / extern / 属性）仅限经审查、std 与现有直接依赖无**语义等价**安全替代的平台边界；必须 cfg + SAFETY + 最小范围 + 健全的安全接口 + RAII/线程归属，禁止 unsafe Send/Sync。不得为去 unsafe 破坏预分配、并发写、大卷空间或错误语义；`native/{api,protocol,daemon,nmh,mobile}` 与 `crates/*`、`scripts/desktop-dev` 的项目源码保持零 unsafe（宏展开/依赖另审：UniFFI 生成胶水为独立审计边界；唯一例外 `crates/app/src/app_icon.rs` 的 macOS `setApplicationIconImage(Some)` 单个调用，用户 2026-10-30 决定）。细则见 `rule://no-unsafe-in-rust`。
+Rust 默认安全：`unsafe`（块 / fn / impl / extern / 属性）仅限经审查、std 与现有直接依赖无**语义等价**安全替代的平台边界；必须 cfg + SAFETY + 最小范围 + 健全的安全接口 + RAII/线程归属，禁止 unsafe Send/Sync。不得为去 unsafe 破坏预分配、并发写、大卷空间或错误语义；`native/{api,protocol,nmh,mobile}` 与 `scripts/desktop-dev` 的项目源码保持零 unsafe（宏展开/依赖另审：UniFFI 生成胶水为独立审计边界）。`native/daemon` 仅允许 `native/daemon/src/directory_check.rs` 在 Windows 用 `GetFileInformationByHandleEx(FileIdInfo)`（不支持的卷回退 `GetFileInformationByHandle`）核对已确认目录的身份；`crates/*` 唯一例外仍为 `crates/app/src/app_icon.rs` 的 macOS `setApplicationIconImage(Some)` 单个调用（用户 2026-10-30 决定）。细则见 `rule://no-unsafe-in-rust`。
 
 ---
+
+## 设计约定
+
+随功能合入的边界说明；除注明「用户决定」的条目外，都不是用户决定。调整时同步实现与文档。
+
+### BT 子文件
+
+[2026-12-20 维护者确认](https://github.com/zerx-lab/FluxDown/pull/1468#pullrequestreview-6428095750)：交互预选和共享目录投递共用同一设备上的免费规则，默认关闭，不同步。规则按最终后缀和最小 MiB 筛选，字幕例外不越过排除项。交互多文件可手选，零命中空选、取消暂停，不超时全选。BT 投递须显式启用且规则开启，单文件同样筛选；零命中或决定时规则失效、变化均记录拒绝，只有显式重试才重取规则。已确认的选择不随规则改变。RSS 仍全选，HTTP 的 `.torrent` 直链仍下载文件。升级前备份；旧引擎不理解待决状态，降级须停机还原备份。
+
+### 目录投递
+
+独立 macOS/Linux daemon 只读投递目录和固定输出目录由宿主环境授权，控制端不得新增路径。可信写者有主机内网访问能力。原件与 `.ready` SHA-256 各自原子改名发布，不删原件。监听正常时不轮询；监听或目录不可用时重试，间隔从 30 秒翻倍到 10 分钟，恢复或手动复扫后重新计。每个输出目标按完整 URL 或种子身份与建单同事务永久去重，失败单独重试。BT 规则及回退约束见「BT 子文件」。GPUI/Web 本地免费，不新增同步或遥测，移动宿主不启用。部署见 `website-v2/src/content/docs/zh/headless-server/setup.md`。
+
+### 统一订阅
+
+订阅扩展限 macOS 桌面及 Linux 服务端 Web，其余暂缓。粘贴地址自动识别，网页未发现订阅要说明原因；实际下载失败复用下载诊断。子目录递归用复选框，默认关闭。同一地址或种子不重复建任务；文件内容去重沿用普通下载已有的内容复用，不另建索引。新建远程目录时输入账号密码，连接测试可选，未测或失败也能保存；SFTP 首次及换钥须确认指纹后才发密码。导入导出放在订阅菜单，先预览、跳过重复项，不导出凭据或授权。分类复用设备规则，显式目录和授权输出不改写。
 
 ## 顶层架构
 

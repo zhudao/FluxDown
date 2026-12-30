@@ -199,6 +199,9 @@ pub struct OfflineBinding {
 /// 暂存账号数上限；超出时丢弃最先的账号，避免状态文件无限增长。
 const SYNC_STASH_LIMIT: usize = 8;
 
+/// 状态文件名。
+const STATE_FILE: &str = "agent-state.json";
+
 /// 设备身份旁路文件名（与 `agent-state.json` 同目录、同权限）。
 const DEVICE_ID_FILE: &str = "device-id";
 
@@ -220,6 +223,55 @@ pub struct CloudNotifyPrefs {
     pub include_url: bool,
     /// 上报时附带保存目录。
     pub include_save_dir: bool,
+}
+
+/// 社区加速的设备本地设置；不进配置同步。
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[serde(default)]
+pub struct CommunityPrefs {
+    /// 上传总速度上限（字节/秒）。
+    pub upload_limit_bytes: u64,
+    /// 每日上传上限（字节），`0` = 不限。
+    pub daily_upload_bytes: u64,
+    /// 同意「帮助其他用户」的账号 → 同意时的说明版本。
+    pub consents: BTreeMap<String, u32>,
+    /// 已经注销、daemon 还没有删除其本机记录的账号。
+    pub forgotten: BTreeSet<String>,
+}
+
+impl Default for CommunityPrefs {
+    fn default() -> Self {
+        Self {
+            upload_limit_bytes: fluxdown_protocol::COMMUNITY_DEFAULT_UPLOAD_LIMIT,
+            daily_upload_bytes: fluxdown_protocol::COMMUNITY_DEFAULT_DAILY_UPLOAD,
+            consents: BTreeMap::new(),
+            forgotten: BTreeSet::new(),
+        }
+    }
+}
+
+impl CommunityPrefs {
+    /// 账号同意过当前版本的说明；说明有实质变化后，旧的同意不再算数。
+    #[must_use]
+    pub fn consented(&self, user_id: &str) -> bool {
+        self.consents.get(user_id) == Some(&crate::community::CONSENT_VERSION)
+    }
+
+    pub fn set_consent(&mut self, user_id: &str, enabled: bool) {
+        if enabled {
+            self.consents
+                .insert(user_id.to_owned(), crate::community::CONSENT_VERSION);
+        } else {
+            self.consents.remove(user_id);
+        }
+    }
+
+    /// 账号已经注销：同意作废，它的本机记录等 daemon 删除。
+    pub fn forget(&mut self, user_id: &str) {
+        self.set_consent(user_id, false);
+        self.forgotten.insert(user_id.to_owned());
+    }
 }
 
 /// agent 可恢复状态；不包含 daemon 下载快照或捕获 header/cookie。
@@ -269,6 +321,8 @@ pub struct AgentState {
     pub cloud_base_url_override: Option<String>,
     /// 云端推送的设备本地偏好（上报开关 / 隐私字段）；不进配置同步，换号不重置。
     pub cloud_notify: CloudNotifyPrefs,
+    /// 社区加速的设备本地设置与按账号保存的同意。
+    pub community: CommunityPrefs,
     /// 逐项同步选择（范围键 → 是否同步）；未选择的项按目录默认值决定，见 [`sync_key_is_local`]。
     /// 设备本地，不随账号切换。
     pub sync_choices: BTreeMap<String, bool>,
@@ -305,6 +359,38 @@ pub fn sync_key_is_local(choices: &BTreeMap<String, bool>, key: &str) -> bool {
         return !synced;
     }
     fluxdown_protocol::setting_spec(scope).is_none_or(|spec| !spec.default_synced)
+}
+
+/// 从已落盘的状态文件读取一项文本偏好，供没有内存状态的入口（一次性进程、系统通知回调）使用。
+/// 文件或键不存在时返回 `None`；偏好写入在应答前已落盘，读到的就是用户刚保存的值。
+pub(crate) fn persisted_text_preference(data_dir: &Path, key: &str) -> Option<String> {
+    #[derive(Default, Deserialize)]
+    #[serde(default)]
+    struct PreferencesOnly {
+        preferences: AgentPreferencesDto,
+    }
+
+    let path = data_dir.join(STATE_FILE);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "could not read saved preferences");
+            return None;
+        }
+    };
+    match serde_json::from_slice::<PreferencesOnly>(&bytes) {
+        Ok(state) => state
+            .preferences
+            .values
+            .get(key)?
+            .as_str()
+            .map(str::to_owned),
+        Err(error) => {
+            tracing::warn!(path = %path.display(), %error, "could not parse saved preferences");
+            None
+        }
+    }
 }
 
 impl AgentState {
@@ -559,7 +645,7 @@ impl StateStore {
         remove_stale_temp_files(&data_dir).await;
         let lock_released = CancellationToken::new();
         Ok(Self {
-            state_path: data_dir.join("agent-state.json"),
+            state_path: data_dir.join(STATE_FILE),
             data_dir,
             lock,
             _announce_release: lock_released.clone().drop_guard(),

@@ -3,6 +3,7 @@
 #[cfg(test)]
 mod tests;
 
+mod download_diagnostics;
 mod ipc;
 mod local;
 mod restart;
@@ -105,6 +106,8 @@ pub struct GatewayService {
     /// FluxCloud 离线下载（`agent.offline.*`）；未装配的宿主（嵌入式移动端）返回 Unsupported，
     /// 也不宣告 `agent.offline` 能力。
     offline: Option<Arc<crate::offline::OfflineService>>,
+    /// 社区加速（`agent.community.*`）；没有数据面的宿主返回 Unsupported，也不宣告能力。
+    community: Option<Arc<crate::community::CommunityService>>,
     /// 访问密钥被改时递增：以旧密钥认证的 `/rpc` 会话据此重新校验，失效即断开。
     access_key_epoch: tokio::sync::watch::Sender<u64>,
     gateway_patch_lock: tokio::sync::Mutex<()>,
@@ -170,6 +173,7 @@ impl GatewayService {
                 Uuid::new_v4().to_string(),
                 vec![
                     method::CAPABILITY_AGENT_GATEWAY.to_owned(),
+                    method::CAPABILITY_AGENT_DOWNLOAD_DIAGNOSTICS.to_owned(),
                     method::CAPABILITY_AGENT_AUTH.to_owned(),
                     method::CAPABILITY_AGENT_SYNC.to_owned(),
                     method::CAPABILITY_AGENT_REMOTE_TASKS.to_owned(),
@@ -186,6 +190,7 @@ impl GatewayService {
             local_log_export: false,
             link: None,
             offline: None,
+            community: None,
             access_key_epoch: tokio::sync::watch::Sender::new(0),
             gateway_patch_lock: tokio::sync::Mutex::new(()),
             listener_control: restart::GatewayControl::new(),
@@ -232,6 +237,26 @@ impl GatewayService {
             self.hello.capabilities.push(capability);
         }
         self
+    }
+
+    /// 装配社区加速（`agent.community.*`），并宣告 `agent.community` 能力。
+    #[must_use]
+    pub(crate) fn with_community(
+        mut self,
+        community: Arc<crate::community::CommunityService>,
+    ) -> Self {
+        self.community = Some(community);
+        let capability = method::CAPABILITY_AGENT_COMMUNITY.to_owned();
+        if !self.hello.capabilities.contains(&capability) {
+            self.hello.capabilities.push(capability);
+        }
+        self
+    }
+
+    fn community(&self) -> Result<&Arc<crate::community::CommunityService>, RpcErrorData> {
+        self.community
+            .as_ref()
+            .ok_or_else(|| RpcErrorData::new(ApplicationErrorCode::Unsupported, false))
     }
 
     fn offline(&self) -> Result<&Arc<crate::offline::OfflineService>, RpcErrorData> {
@@ -285,6 +310,18 @@ impl GatewayService {
             Some(params),
         ))
         .await
+    }
+
+    /// Only the assistant's confirmed measurement tool calls this typed internal
+    /// route. All gateway RPC sessions (including dispatch_local) still refuse
+    /// direct measurement requests.
+    pub(crate) async fn measure_routes_for_assistant(
+        &self,
+        params: fluxdown_protocol::NetMeasureParams,
+    ) -> Result<fluxdown_protocol::NetMeasureResultDto, RpcErrorData> {
+        self.daemon
+            .call(method::DAEMON_NET_MEASURE_ROUTES, Some(params))
+            .await
     }
 
     pub(crate) fn notify_system_open_batch_issues(&self, not_added: u64, unknown: bool) {
@@ -445,12 +482,17 @@ impl GatewayService {
                     .await
                     .map(|()| serde_json::json!({ "ok": true })),
             ),
-            method::AGENT_AUTH_LOGOUT => cloud_value(
-                self.auth
-                    .logout()
-                    .await
-                    .map(|()| serde_json::json!({ "ok": true })),
-            ),
+            method::AGENT_AUTH_LOGOUT => {
+                if let Some(community) = &self.community {
+                    community.leave().await;
+                }
+                cloud_value(
+                    self.auth
+                        .logout()
+                        .await
+                        .map(|()| serde_json::json!({ "ok": true })),
+                )
+            }
             method::AGENT_AUTH_REFRESH_PROFILE => {
                 self.profile_request(Method::GET, "", None, true).await
             }
@@ -626,6 +668,42 @@ impl GatewayService {
                 let params = parse_params::<fluxdown_protocol::OfflineFetchParams>(request.params)?;
                 self.offline()?.fetch(params).await.and_then(to_value)
             }
+            method::AGENT_COMMUNITY_GET => self.community()?.get().await.and_then(to_value),
+            method::AGENT_COMMUNITY_REFRESH => self.community()?.refresh().await.and_then(to_value),
+            method::AGENT_COMMUNITY_SET_SHARING => {
+                let params =
+                    parse_params::<fluxdown_protocol::CommunitySharingParams>(request.params)?;
+                self.community()?
+                    .set_sharing(params.enabled)
+                    .await
+                    .and_then(to_value)
+            }
+            method::AGENT_COMMUNITY_SET_LIMITS => {
+                let params =
+                    parse_params::<fluxdown_protocol::CommunityLimitsParams>(request.params)?;
+                self.community()?
+                    .set_limits(params)
+                    .await
+                    .and_then(to_value)
+            }
+            method::AGENT_COMMUNITY_FILES => {
+                self.community()?;
+                let Some(user_id) = self.cloud.current_user_id().await else {
+                    return to_value(fluxdown_protocol::CommunityFilesDto::default());
+                };
+                self.daemon
+                    .call(
+                        method::DAEMON_COMMUNITY_FILES,
+                        Some(fluxdown_protocol::CommunityFilesParams { user_id }),
+                    )
+                    .await
+            }
+            method::AGENT_COMMUNITY_REPORT => {
+                let params =
+                    parse_params::<fluxdown_protocol::CommunityReportParams>(request.params)?;
+                self.community()?.report(&params).await?;
+                Ok(serde_json::json!({ "ok": true }))
+            }
             method::AGENT_REFERRAL_SUMMARY => {
                 cloud_value(self.cloud.referral("/summary", Method::GET, None).await)
             }
@@ -655,8 +733,18 @@ impl GatewayService {
                     .await
             }
             method::AGENT_PREFERENCES_PATCH => {
-                self.preferences_patch(params_or_empty(request.params))
-                    .await
+                let params = params_or_empty(request.params);
+                // 该偏好是会在本机启动的程序：配对设备 / 访问密钥会话不得改写。server 模式一律拒绝：
+                // 那里的 `allow_local_platform` 只放行打开 / 定位任务产物，远端客户端也可能为 `true`。
+                let command = crate::platform::file_manager::REVEAL_FILE_CMD_PREF;
+                if (self.server_mode || !session.allow_local_platform)
+                    && params
+                        .get("values")
+                        .is_some_and(|values| values.get(command).is_some())
+                {
+                    return Err(RpcErrorData::new(ApplicationErrorCode::Unsupported, false));
+                }
+                self.preferences_patch(params).await
             }
             method::AGENT_CLOUD_NOTIFY_GET => to_value(self.notify.get().await),
             method::AGENT_CLOUD_NOTIFY_REFRESH => cloud_value(self.notify.refresh().await),
@@ -1066,6 +1154,14 @@ impl GatewayService {
                 })
                 .await
             }
+            method::AGENT_DOWNLOAD_DIAGNOSTICS_SNAPSHOT
+            | method::AGENT_DOWNLOAD_DIAGNOSTICS_PLAN
+            | method::AGENT_DOWNLOAD_DIAGNOSTICS_CANCEL => {
+                session.diagnostics.dispatch(self, session, request).await
+            }
+            method::AGENT_DOWNLOAD_DIAGNOSTICS_RUN => {
+                session.diagnostics.run(self, session, request.params).await
+            }
             method::AGENT_DIAGNOSTICS_RUN => {
                 diagnostics_value(self.diagnostics.run().await).and_then(to_value)
             }
@@ -1093,6 +1189,70 @@ impl GatewayService {
                 .map_err(update_error)
                 .and_then(to_value),
             method::AGENT_UPDATE_CANCEL => to_value(self.update.cancel()),
+            method::DAEMON_RSS_TRANSFER => {
+                let desktop = cfg!(target_os = "macos")
+                    && !self.server_mode
+                    && session.allow_local_platform
+                    && matches!(session.auth.credential(), RpcCredential::Agent);
+                let server = cfg!(target_os = "linux")
+                    && self.server_mode
+                    && !matches!(session.auth.credential(), RpcCredential::Device { .. });
+                if !desktop && !server {
+                    return Err(RpcErrorData::new(ApplicationErrorCode::Unsupported, false));
+                }
+                self.daemon
+                    .call::<serde_json::Value, serde_json::Value>(&request.method, request.params)
+                    .await
+            }
+            method::AGENT_SUBSCRIPTION_AUTHORIZE
+            | method::AGENT_SUBSCRIPTION_REVOKE
+            | method::AGENT_SUBSCRIPTION_FOLDERS
+            | method::AGENT_SUBSCRIPTION_CREDENTIAL
+            | method::DAEMON_RSS_VALIDATE
+            | method::DAEMON_RSS_CREATE_SOURCE
+            | method::DAEMON_RSS_UPDATE_SOURCE => {
+                let desktop = cfg!(target_os = "macos")
+                    && !self.server_mode
+                    && session.allow_local_platform
+                    && matches!(session.auth.credential(), RpcCredential::Agent);
+                let server = cfg!(target_os = "linux")
+                    && self.server_mode
+                    && !matches!(session.auth.credential(), RpcCredential::Device { .. });
+                let mut params = request.params.unwrap_or_else(|| serde_json::json!({}));
+                let obj = subscription_params(&mut params, &request.method, desktop, server)?;
+                if request.method == method::AGENT_SUBSCRIPTION_CREDENTIAL {
+                    obj.insert(
+                        "_remoteSession".into(),
+                        serde_json::json!(session.subscription_session),
+                    );
+                }
+                if desktop {
+                    obj.insert(
+                        "_subscriptionSession".into(),
+                        serde_json::json!(session.subscription_session),
+                    );
+                }
+                let mut result = self
+                    .daemon
+                    .call::<_, serde_json::Value>(&request.method, Some(params))
+                    .await?;
+                if request.method == method::AGENT_SUBSCRIPTION_FOLDERS
+                    && let Some(obj) = result.as_object_mut()
+                {
+                    obj.insert(
+                        "remoteDirectories".into(),
+                        serde_json::json!(
+                            self.server_mode
+                                && cfg!(target_os = "linux")
+                                && !matches!(
+                                    session.auth.credential(),
+                                    RpcCredential::Device { .. }
+                                )
+                        ),
+                    );
+                }
+                Ok(result)
+            }
             name if name.starts_with("daemon.") => {
                 self.daemon
                     .call::<serde_json::Value, serde_json::Value>(name, request.params)
@@ -1109,15 +1269,26 @@ impl GatewayService {
         body: serde_json::Value,
     ) -> Result<serde_json::Value, RpcErrorData> {
         let epoch = self.cloud.request_epoch();
-        self.cloud
-            .at_epoch(epoch)
+        let cloud = self.cloud.at_epoch(epoch);
+        let user_id = cloud.current_user_id().await;
+        let session_changed = |error: &CloudError| error.code.as_deref() == Some("session_changed");
+        match cloud
             .profile_call(Method::POST, "/delete", Some(&body))
             .await
-            .map_err(cloud_error_data)?;
-        match self.cloud.clear_session_epoch(epoch).await {
-            Ok(()) => {}
-            Err(error) if error.code.as_deref() == Some("session_changed") => {}
+        {
+            Ok(_) => {}
+            // 有状态码 = 云端已答成功，只是推送先清掉了会话。
+            Err(error) if session_changed(&error) && error.status.is_some() => {}
             Err(error) => return Err(cloud_error_data(error)),
+        }
+        let cleared = self.cloud.clear_session_epoch(epoch).await;
+        // 账号已经不在了：会话没有清干净也要删除它的本机记录。
+        if let (Some(community), Some(user_id)) = (&self.community, user_id) {
+            community.forget(&user_id).await;
+        }
+        match cleared {
+            Err(error) if !session_changed(&error) => return Err(cloud_error_data(error)),
+            _ => {}
         }
         Ok(serde_json::json!({ "ok": true }))
     }
@@ -2057,9 +2228,11 @@ impl GatewayService {
     ) -> Result<serde_json::Value, RpcErrorData> {
         let task_id = required_string(&params, "taskId")?;
         let task = self.persisted_artifact_task(task_id).await?;
+        // server 模式的客户端可能在远端：不启动状态文件里留下的自定义命令。
+        let custom_manager = !self.server_mode;
         platform_blocking(move || {
             if reveal {
-                crate::platform::reveal_task(&task)
+                crate::platform::reveal_task(&task, custom_manager)
             } else {
                 crate::platform::open_task(&task)
             }
@@ -2299,6 +2472,40 @@ fn sound_preview_error(error: crate::sound::PreviewError) -> RpcErrorData {
                 .with_reason(fluxdown_protocol::ErrorReason::SoundUnplayable)
         }
     }
+}
+
+fn subscription_params<'a>(
+    params: &'a mut serde_json::Value,
+    name: &str,
+    desktop: bool,
+    server: bool,
+) -> Result<&'a mut serde_json::Map<String, serde_json::Value>, RpcErrorData> {
+    let obj = params
+        .as_object_mut()
+        .ok_or_else(|| invalid_field("params"))?;
+    obj.remove("_subscriptionSession");
+    obj.remove("_remoteSession");
+    let local_grant = matches!(
+        name,
+        method::AGENT_SUBSCRIPTION_AUTHORIZE | method::AGENT_SUBSCRIPTION_REVOKE
+    );
+    let directory = matches!(
+        name,
+        method::AGENT_SUBSCRIPTION_CREDENTIAL | method::AGENT_SUBSCRIPTION_FOLDERS
+    ) || obj
+        .get("providerId")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(crate::api_host::directory_provider);
+    if (!desktop && local_grant) || (!desktop && !server && directory) {
+        return Err(RpcErrorData::new(ApplicationErrorCode::Unsupported, false));
+    }
+    if name == method::DAEMON_RSS_VALIDATE && !desktop && !server {
+        if obj.get("discoveryPage").is_some_and(|page| !page.is_null()) {
+            return Err(RpcErrorData::new(ApplicationErrorCode::Unsupported, false));
+        }
+        obj.remove("discover");
+    }
+    Ok(obj)
 }
 
 fn invalid_field(field: &str) -> RpcErrorData {
@@ -3122,6 +3329,11 @@ async fn run_socket(
                             responses = Some(response_rx);
                             advertised_torrent_import = *torrent_import.borrow_and_update();
                             let mut hello = service.session_hello(session.allow_local_platform, advertised_torrent_import);
+                            if cfg!(target_os = "linux") && service.server_mode
+                                && !matches!(session.auth.credential(), RpcCredential::Device { .. })
+                            {
+                                hello.capabilities.push(method::CAPABILITY_AGENT_SUBSCRIPTION_TOOLS.to_owned());
+                            }
                             if ui_acknowledges_bootstrap {
                                 events.desktop_launch_gate().begin_bootstrap();
                                 hello.capabilities.push(method::CAPABILITY_CLIENT_UI_READY.to_owned());
@@ -3270,6 +3482,7 @@ async fn run_socket(
             (ui_acknowledges_bootstrap || legacy_desktop).then(|| events.desktop_launch_gate());
         let _ = owner.stop(gate);
     }
+    session.diagnostics.close();
     finish_writer(out, writer).await;
     drop(events);
     if ui_client {
@@ -3561,6 +3774,8 @@ impl GatewayService {
 ///   下载目录，放开它等于让远端会话搬走主机上的任意文件。
 /// - `daemon.migration.*`：导出旧版设备身份私钥、配对密钥与网关令牌，或抢先确认让迁移不再进行。
 /// - `daemon.cdnReports.*` / `daemon.cdnConfig.apply`：取走待上报数据，或改写 agent 下发的解析配置。
+/// - `daemon.community.*`：以当前账号的名义收发社区请求，由 `community` 模块按用户的同意配置；
+///   客户端走 `agent.community.*`。
 /// - `daemon.diagnostics.{probe,fixComponent}`：`probe` 会在参数给出的任意目录试写；客户端走
 ///   `agent.diagnostics.*`。
 /// - `daemon.throttle.set`：游戏模式的临时限速，由 agent 设置与撤销。
@@ -3568,6 +3783,9 @@ fn internal_daemon_method(method_name: &str) -> bool {
     matches!(
         method_name,
         method::DAEMON_BT_GUARD_CLOUD_APPLY
+            | method::DAEMON_RSS_CATEGORY_ROUTE
+            | method::DAEMON_NET_MEASURE_ROUTES
+            | method::DAEMON_DIAGNOSTICS_DIRECTORY
             | method::DAEMON_BT_GUARD_EVIDENCE_DRAIN
             | method::DAEMON_PLUGIN_INSTALL_PRIVATE
             | method::DAEMON_PLUGIN_REVOKE_PRIVATE
@@ -3580,6 +3798,10 @@ fn internal_daemon_method(method_name: &str) -> bool {
             | method::DAEMON_CDN_REPORTS_PEEK
             | method::DAEMON_CDN_REPORTS_ACK
             | method::DAEMON_CDN_CONFIG_APPLY
+            | method::DAEMON_COMMUNITY_CONFIGURE
+            | method::DAEMON_COMMUNITY_CALLS
+            | method::DAEMON_COMMUNITY_ANSWER
+            | method::DAEMON_COMMUNITY_FILES
             | method::DAEMON_DIAGNOSTICS_PROBE
             | method::DAEMON_DIAGNOSTICS_FIX_COMPONENT
             | method::DAEMON_THROTTLE_SET
@@ -3662,12 +3884,11 @@ fn lane_for(method_name: &str) -> Lane {
     if method_name == method::AGENT_REMOTE_RECONNECT {
         return Lane::Local;
     }
+    if fluxdown_protocol::method::is_slow_daemon_method(method_name) {
+        return Lane::DaemonSlow;
+    }
     if method_name.starts_with("daemon.") {
-        return if fluxdown_protocol::method::is_slow_daemon_method(method_name) {
-            Lane::DaemonSlow
-        } else {
-            Lane::Daemon
-        };
+        return Lane::Daemon;
     }
     // 助手方法是云端往返(建会话、提问等响应头),且 `cancel` / `confirm` 必须能越过在途的提问:
     // 与慢 daemon 调用同道并发下发,不占用串行的 Local / Cloud 通道。
@@ -3712,7 +3933,7 @@ fn lane_for(method_name: &str) -> Lane {
     ) {
         return Lane::Icon;
     }
-    const CLOUD_PREFIXES: [&str; 12] = [
+    const CLOUD_PREFIXES: [&str; 13] = [
         "agent.auth.",
         "agent.profile.",
         "agent.device.",
@@ -3722,6 +3943,7 @@ fn lane_for(method_name: &str) -> Lane {
         "agent.pluginFavorite.",
         "agent.privatePlugin.",
         "agent.cloudTheme.",
+        "agent.community.",
         "agent.remote.",
         "agent.sync.",
         "agent.update.",
@@ -3741,6 +3963,8 @@ fn lane_for(method_name: &str) -> Lane {
     } else if method_name.starts_with("agent.link.")
         || method_name == method::AGENT_SOUND_PREVIEW
         || method_name.starts_with("agent.diagnostics.")
+        || method_name == method::AGENT_DOWNLOAD_DIAGNOSTICS_PLAN
+        || method_name == method::AGENT_DOWNLOAD_DIAGNOSTICS_RUN
     {
         Lane::Slow
     } else {
@@ -3749,6 +3973,7 @@ fn lane_for(method_name: &str) -> Lane {
 }
 
 struct RequestLanes {
+    diagnostics: Arc<download_diagnostics::Session>,
     cloud: tokio::sync::mpsc::Sender<RpcRequest>,
     daemon: tokio::sync::mpsc::Sender<RpcRequest>,
     daemon_slow: tokio::sync::mpsc::Sender<RpcRequest>,
@@ -3792,6 +4017,7 @@ impl RequestLanes {
         let repair = start();
         let (daemon_slow, mut receiver) = tokio::sync::mpsc::channel::<RpcRequest>(LANE_QUEUE);
         let service = Arc::clone(service);
+        let diagnostics = Arc::clone(&session.diagnostics);
         let session = session.clone();
         tasks.spawn(async move {
             let mut calls = tokio::task::JoinSet::new();
@@ -3832,6 +4058,7 @@ impl RequestLanes {
             slow,
             repair,
             tasks,
+            diagnostics,
         }
     }
 
@@ -3845,7 +4072,9 @@ impl RequestLanes {
             slow,
             repair,
             mut tasks,
+            diagnostics,
         } = self;
+        diagnostics.close();
         drop((cloud, daemon, daemon_slow, local, icon, slow, repair));
         while let Some(completed) = tasks.join_next().await {
             if let Err(error) = completed {

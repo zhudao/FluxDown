@@ -56,8 +56,7 @@ fn dash_runtime(task_id: &str, state: &ProgressState) -> TaskRuntime {
                 active: s.active,
             })
             .collect(),
-        source_bytes: None,
-        hls_fragments: None,
+        ..Default::default()
     }
 }
 
@@ -1328,6 +1327,7 @@ async fn download_track_coordinated(
         // 轨对是大文件 HTTP 分段流，额外网卡链路直接增益；规划与挂载全在
         // coordinator 内完成，与 mux 时序无关。
         p.multi_nic.clone(),
+        None,
     )
     .await;
 
@@ -4014,6 +4014,7 @@ mod tests {
             run_meta: crate::intercept_port::RunMeta::default(),
             auto_proxy: None,
             multi_nic: None,
+            peer_source: None,
             task_id: "t-dash".to_string(),
             url: url.to_string(),
             save_dir: dir.to_string_lossy().to_string(),
@@ -4674,6 +4675,10 @@ mod tests {
         assert_eq!(seen.len(), 1, "单飞：整次运行只询问插件一次");
         assert_eq!(seen[0].2["status"], 403);
         assert_eq!(seen[0].2["stage"], "refresh");
+        assert_eq!(
+            seen[0].2["request"]["url"],
+            format!("http://{address}/s0.m4s")
+        );
     }
 
     #[tokio::test]
