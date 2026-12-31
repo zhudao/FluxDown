@@ -15,6 +15,7 @@ import {
   isCramped,
   isLandscape,
   isLargeText,
+  readableGlass,
   Text,
   type TextTone,
 } from "../../ui";
@@ -182,6 +183,7 @@ export function ActionBar(props: ActionBarProps): JSX.Element {
 }
 
 function startLabel(form: NewTaskForm): string {
+  if (form.recordFlv()) return t("recordHttpFlv");
   const total = totalOf(form);
   if (form.destination().kind === "devices") return total <= 1 ? t("mobileDispatchSend") : t("appDispatchMany", { n: total });
   if (total > 1) return t("appNewStartMany", { n: total });
@@ -235,7 +237,7 @@ function NoticeRow(props: { notice: Notice; testID: string }): JSX.Element {
   return (
     <View
       class={`flex-row flex-wrap items-center justify-between gap-x-2 ${floats ? "rounded-[24px] px-4 py-2.5" : ""}`}
-      style={floats ? { glassEffect: "regular" } : undefined}
+      style={floats ? readableGlass() : undefined}
     >
       <View
         class="min-w-0 shrink grow basis-40 flex-row gap-2"

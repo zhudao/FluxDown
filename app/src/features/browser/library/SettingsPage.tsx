@@ -1,4 +1,4 @@
-// 内置浏览器的设置：搜索引擎、拦截与清除，都只存在这部手机上。
+// 内置浏览器的设置：搜索引擎、资源识别、插件页面脚本、拦截与清除，都只存在这部手机上。
 import type { JSX } from "nsh";
 import { batch, effect, signal, untracked, View } from "nsh";
 import { Haptics } from "nsh/mobile";
@@ -10,6 +10,8 @@ import { Button, Card, Checkbox, Page, Row, Section, Text } from "../../../ui";
 import { SettingItem } from "../../settings/app/focus";
 import { OptionList, PrefSwitch, Problem } from "../../settings/app/rows";
 import { ENGINE_IDS, type EngineId, ENGINES } from "../address";
+import { COMMUNITY_RULES, VIDEO_BUTTON } from "../rules/sync";
+import { ScriptsSection } from "../scripts/controls";
 import { CLEAR_ON_EXIT, clearBrowsing, type ClearChoice } from "./clearing";
 import { SEARCH_ENGINE, searchEngine } from "./engine";
 import { loadVisits, visits } from "./history";
@@ -29,6 +31,11 @@ export function BrowserSettingsPage(): JSX.Element {
     <Page title={t("appBrowserSettings")} variant="pushed">
       <SystemEntry />
       <Engine />
+      <Section title={t("appBrowserSniffing")}>
+        <PrefSwitch name={VIDEO_BUTTON} initial={true} title={t("appBrowserVideoButton")} description={t("appBrowserVideoButtonDetail")} />
+        <PrefSwitch name={COMMUNITY_RULES} initial={true} title={t("appBrowserCommunityRules")} description={t("appBrowserCommunityRulesDetail")} />
+      </Section>
+      <ScriptsSection />
       <Section title={t("appAboutPrivacy")}>
         <PrefSwitch name={THIRD_PARTY_COOKIES} initial={false} title={t("appBrowserThirdParty")} description={t("appBrowserThirdPartyDetail")} />
         <PrefSwitch name={POPUPS} initial={false} title={t("appBrowserPopups")} description={t("appBrowserPopupsDetail")} />
@@ -42,9 +49,11 @@ export function BrowserSettingsPage(): JSX.Element {
 /** 默认浏览器与桌面图标。用户可能在系统设置里改，每次回到这一页都重新读。 */
 function SystemEntry(): JSX.Element {
   const entry = signal<BrowserEntry | null>(null);
-  const failure = signal<string | null>(null);
+  /** 读当前状态失败也写在这一行。 */
+  const browserFailure = signal<string | null>(null);
+  const iconFailure = signal<string | null>(null);
   const active = usePageActive();
-  const follow = async (change: () => Promise<BrowserEntry>) => {
+  const follow = async (failure: typeof browserFailure, change: () => Promise<BrowserEntry>) => {
     failure.set(null);
     try {
       entry.set(await change());
@@ -53,7 +62,7 @@ function SystemEntry(): JSX.Element {
     }
   };
   effect(() => {
-    if (active() && appVisible()) untracked(() => void follow(native.browser.entry));
+    if (active() && appVisible()) untracked(() => void follow(browserFailure, native.browser.entry));
   });
   return (
     <Section title={t("appBrowserSystem")}>
@@ -63,8 +72,8 @@ function SystemEntry(): JSX.Element {
           description={entry()?.isDefault ? t("appBrowserIsDefault") : t("appBrowserDefaultDetail")}
           accessory={entry()?.isDefault ? "check" : "chevron"}
           readOnly={entry()?.isDefault === true}
-          onPress={() => void follow(native.browser.requestDefault)}
-          error={failure()}
+          onPress={() => void follow(browserFailure, native.browser.requestDefault)}
+          error={browserFailure()}
           testID={DEFAULT_BROWSER}
         />
       </SettingItem>
@@ -72,8 +81,9 @@ function SystemEntry(): JSX.Element {
         <Row
           title={t("appBrowserIcon")}
           description={t("appBrowserIconDetail")}
-          toggle={{ checked: entry()?.icon === true, onChange: (on) => void follow(() => native.browser.setIcon({ on })) }}
+          toggle={{ checked: entry()?.icon === true, onChange: (on) => void follow(iconFailure, () => native.browser.setIcon({ on })) }}
           readOnly={entry() === null}
+          error={iconFailure()}
           testID={BROWSER_ICON}
         />
       </SettingItem>

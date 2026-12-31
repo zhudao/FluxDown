@@ -1,7 +1,7 @@
 // 表单里的链接：输入框的文字、从中认出的链接、改过的文件名与单独去掉的条目。
 import type { Accessor } from "nsh";
 import { batch, computed, signal, untracked } from "nsh";
-import { entryToText, removeDraftUrls } from "../../shared/links";
+import { entryToText, parseFlvInput, removeDraftUrls } from "../../shared/links";
 import type { BatchLink } from "./batch";
 import { isolate, type LineIssue, type LinkCommand, recognize, tidy } from "./recognize";
 
@@ -25,6 +25,8 @@ export interface LinkSeed {
   streams?: readonly string[];
   /** 要用 POST 提交的链接与它的 urlencoded 请求体。 */
   forms?: readonly (readonly [url: string, body: string])[];
+  /** 声音在另一个文件里的链接与它的音轨地址。 */
+  audios?: readonly (readonly [url: string, audioUrl: string])[];
 }
 
 export interface FormLink {
@@ -42,6 +44,8 @@ export interface FormLink {
   readonly stream: boolean;
   /** 要用 POST 提交的 urlencoded 请求体；null 是普通的 GET。 */
   readonly form: string | null;
+  /** 音轨的地址，下载后与画面合成一个文件；null 是没有单独的音轨。 */
+  readonly audioUrl: string | null;
   /** 来源已经知道的字节数。 */
   readonly size: number | null;
 }
@@ -89,7 +93,7 @@ interface LinkEvents {
 }
 
 /** 组件体内调用。 */
-export function useFormLinks(initial: LinkSeed, events: LinkEvents) {
+export function useFormLinks(initial: LinkSeed, events: LinkEvents, recording: Accessor<boolean> = () => false) {
   const text = signal(initial.text ?? "");
   const literal = signal<ReadonlySet<string>>(new Set(initial.literal));
   const removed = signal<ReadonlySet<string>>(new Set(initial.removed));
@@ -98,8 +102,13 @@ export function useFormLinks(initial: LinkSeed, events: LinkEvents) {
   const sizes = new Map(initial.sizes);
   const streams = new Set(initial.streams);
   const forms = new Map(initial.forms);
+  const audios = new Map(initial.audios);
 
-  const recognition = computed(() => recognize({ text: text(), literalUrls: literal() }));
+  const recognition = computed(() => {
+    if (!recording()) return recognize({ text: text(), literalUrls: literal() });
+    const parsed = parseFlvInput(text());
+    return { entries: parsed.entries, repeated: 0, issues: [], rangeLimitExceeded: false, unexpanded: [] };
+  });
   const links = computed<readonly FormLink[]>(() => {
     const gone = removed();
     const renamed = names();
@@ -116,6 +125,7 @@ export function useFormLinks(initial: LinkSeed, events: LinkEvents) {
           checksum,
           stream: streams.has(url),
           form: forms.get(url) ?? null,
+          audioUrl: audios.get(url) ?? null,
           size: sizes.get(url) ?? null,
         };
       });
@@ -146,6 +156,10 @@ export function useFormLinks(initial: LinkSeed, events: LinkEvents) {
   };
   const remove = (urls: readonly string[]) => {
     const gone = new Set(urls);
+    if (untracked(recording)) {
+      if (gone.has(untracked(text).trim())) replaceText("");
+      return;
+    }
     const next = removeDraftUrls(isolate({ text: untracked(text), literalUrls: untracked(literal) }, gone), gone);
     // 编号范围一行展开成多条，去不掉整行，单独记下。
     const left = recognize(next).entries.filter((entry) => gone.has(entry.url));
@@ -159,10 +173,12 @@ export function useFormLinks(initial: LinkSeed, events: LinkEvents) {
   const api: FormLinks = {
     text,
     setText(next) {
+      if (untracked(recording)) { replaceText(next); return; }
       const pasted = insertedLength(untracked(text), next) >= PASTED_LENGTH;
       batch(() => replaceText(pasted ? absorb(next) : next));
     },
     paste(raw) {
+      if (untracked(recording)) { replaceText(raw); return; }
       batch(() => {
         const added = absorb(raw).trim();
         if (added === "") return;
@@ -222,6 +238,7 @@ export function useFormLinks(initial: LinkSeed, events: LinkEvents) {
           sizes: [...sizes].filter(([url]) => present.has(url)),
           streams: [...streams].filter((url) => present.has(url)),
           forms: [...forms].filter(([url]) => present.has(url)),
+          audios: [...audios].filter(([url]) => present.has(url)),
         };
       }),
   };

@@ -26,43 +26,10 @@ use crate::file_exists::OverwritePolicy;
 use crate::job::DownloadParams;
 use crate::job::FrameSource;
 use crate::protocol_proxy::DownloadProtocol;
-use crate::request_spec::{RequestSpec, SessionCookies};
 use crate::speed_limiter::SpeedLimiter;
 
 mod resume;
 mod start;
-
-/// 未完成任务的 HLS 会话，以及它所依附的捕获 Cookie。
-pub(super) struct RetainedSession {
-    captured: String,
-    cookies: SessionCookies,
-}
-
-impl DownloadManager {
-    /// 取本任务的 HLS 会话。捕获的 Cookie 换过（用户修改、插件重新解析）就从空会话开始，
-    /// 旧账号的服务器 Cookie 不能盖住新凭据。
-    fn retained_session(&mut self, task_id: &str, spec: &RequestSpec) -> SessionCookies {
-        let captured = spec
-            .extra_headers
-            .iter()
-            .find_map(|(name, value)| name.eq_ignore_ascii_case("cookie").then_some(value))
-            .unwrap_or(&spec.cookies);
-        if let Some(kept) = self.hls_sessions.get(task_id)
-            && kept.captured == *captured
-        {
-            return kept.cookies.clone();
-        }
-        let cookies = SessionCookies::default();
-        self.hls_sessions.insert(
-            task_id.to_owned(),
-            RetainedSession {
-                captured: captured.clone(),
-                cookies: cookies.clone(),
-            },
-        );
-        cookies
-    }
-}
 
 /// 一轮已登记、已认领（库里为「准备中」）的运行。
 struct RunSlot {
@@ -107,6 +74,7 @@ struct HttpPlan {
     overwrite: OverwritePolicy,
     protocol: DownloadProtocol,
     html_only: bool,
+    record_flv: bool,
     verify_hls_source: bool,
     hls_http_fallback: bool,
     fresh_download: bool,
@@ -232,9 +200,9 @@ impl DownloadManager {
             Err(message) => Err(message),
         };
         match spawned {
-            Ok((handle, hls_discard)) => {
+            Ok((handle, recording)) => {
                 self.runs
-                    .attach(&slot.task_id, slot.generation, handle, hls_discard);
+                    .attach(&slot.task_id, slot.generation, handle, recording);
             }
             Err(message) => {
                 self.fail_start(&slot.task_id, message, &slot.queue_id, slot.is_bt)
@@ -247,7 +215,7 @@ impl DownloadManager {
         &mut self,
         slot: &RunSlot,
         plan: HttpPlan,
-    ) -> Result<(JoinHandle<()>, Option<CancellationToken>), String> {
+    ) -> Result<(JoinHandle<()>, Option<crate::recording::Control>), String> {
         let task_id = slot.task_id.as_str();
         // 一次性备用链路（Auto）与解析钉定的出口在此消费，站点规则 / Auto 决策 / 专属
         // client 的取舍只有这一份实现。
@@ -288,7 +256,12 @@ impl DownloadManager {
             plan.body,
         );
         spec.egress = router;
-        spec.retained_session = Some(self.retained_session(task_id, &spec));
+        spec.retained_session = Some(
+            self.hls_sessions
+                .entry(task_id.to_owned())
+                .or_default()
+                .clone(),
+        );
         spec.site_request_headers = self.site_request_headers.clone();
         spec.explicit_user_agent = !plan.user_agent.trim().is_empty();
         spec.initial_captured_user_agent = plan.initial_captured_user_agent;
@@ -420,21 +393,26 @@ impl DownloadManager {
             }
             Some(Arc::clone(claim))
         };
-        let hls_discard = (plan.protocol == DownloadProtocol::Hls && !plan.hls_http_fallback)
-            .then(CancellationToken::new);
+        let recording = (plan.record_flv
+            || matches!(
+                plan.protocol,
+                DownloadProtocol::Hls | DownloadProtocol::Dash
+            ) && !plan.hls_http_fallback)
+            .then(|| crate::recording::Control::new(task_id));
         let run = HttpFamilyRun {
             params,
             active_identity,
             protocol: plan.protocol,
             verify_hls_source: plan.verify_hls_source,
-            hls_discard: hls_discard.clone(),
+            recording: recording.clone(),
             html_only: plan.html_only,
+            record_flv: plan.record_flv,
             fresh_download: plan.fresh_download,
             // 命名、dedup 与预订都在 worker 序幕里执行：probe 是网络 IO，不得占住 actor。
             prelude: plan.prelude.map(|origin| PreludeCtx {
                 global: self.file_exists_behavior,
                 protocol: plan.protocol,
-                html_only: plan.html_only,
+                dedup_only: plan.html_only || plan.record_flv,
                 origin,
             }),
             reserved_set: Arc::clone(&self.reserved_temp_paths),
@@ -447,7 +425,7 @@ impl DownloadManager {
         };
         let span = tracing::error_span!("download_task", task_id = %slot.task_id);
         let handle = tokio::spawn(run_http_family_task(run).instrument(span));
-        Ok((handle, hls_discard))
+        Ok((handle, recording))
     }
 
     /// 确保 BT 会话可用。BT 不走 HTTP 出口决策，解析留下的出口一并作废。

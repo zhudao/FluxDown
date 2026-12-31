@@ -23,6 +23,7 @@
 | `README.md`（本文件） | 决定细则、架构全图、顶层目录树 |
 | `desktop-notifications.md` | 桌面原生通知、开发包身份、激活与验证边界 |
 | `engine.md` | 状态与数据模型、DB 表与字段语义、6 协议、引擎子系统、插件系统、受管组件 |
+| `live-recording.md` | 直播录制设计：三协议、控制权、恢复与跨端验收 |
 | `hosts-and-api.md` | HTTP API 路由组与鉴权、agent / cli / nmh / updater、headless server env 与路由 |
 | `clients.md` | GPUI 桌面、原生 Android/iOS、旧数据与主题兼容、扩展、用户脚本、Web SPA、官网 |
 | `ops.md` | 日志系统、发布与 CI、设计文档实现状态 |
@@ -75,6 +76,10 @@ BT 防吸血名字规则（用户 2026-11-12 决定）：按客户端名 / Peer 
 
 插件界面（用户 2026-12-28 决定）：默认使用 NSH，取代 PC 与 Web 原先各自渲染的插件专用界面层；同一份 `bundle.js` 须在 PC、Web、Android 与 iOS 完整版直接可用，触屏与窄屏差异由 SDK 控件内部处理，不为手机另出包；旧版插件（可移植视图、GPUI Shell 桌面脚本）必须继续可用。兼容层以 gpui-shell 源码支持的接口为准，不以现有插件用到的为限；做不到的行为逐条登记，不静默忽略。实现见 `clients.md`「插件界面」。
 
+### 内置浏览器
+
+内置浏览器（用户 2026-12-31 决定）：移动端内置浏览器补齐浏览器扩展的能力（资源嗅探、云端与插件规则、批量抓取链接、视频下载按钮、插件页面脚本），范围只有 Android 完整版，iOS 不做。系统 WebView 不能装扩展，页面脚本因此获准作为「只经浏览器 `userScripts` API 执行」的唯一例外：用 `androidx.webkit` 的 `JavaScriptExecutionWorld` 每插件一个隔离环境注入，其余约束不变——每个插件首次启用须在这台手机上确认，不存源码副本，`fluxdown` 能力与扩展相同，不用 `eval`。系统 WebView 不支持隔离环境时不运行，不退回到网页自己的环境。
+
 ### 静默更新
 
 静默自动更新（用户 2026-11-15 决定，#326）：默认关、设备本地显式开启；仅全部桌面窗口关闭、无下载 / 做种活动且无需提权时自动安装并重启后台服务，不主动开窗。Android 仍须系统确认，系统包授权不绕过。
@@ -118,7 +123,7 @@ CDN 加速网络（用户 2026-11-30 决定，遥测红线第二个例外）：c
 
 ### Rust 安全
 
-Rust 默认安全：`unsafe`（块 / fn / impl / extern / 属性）仅限经审查、std 与现有直接依赖无**语义等价**安全替代的平台边界；必须 cfg + SAFETY + 最小范围 + 健全的安全接口 + RAII/线程归属，禁止 unsafe Send/Sync。不得为去 unsafe 破坏预分配、并发写、大卷空间或错误语义；`native/{api,protocol,nmh,mobile}` 与 `scripts/desktop-dev` 的项目源码保持零 unsafe（宏展开/依赖另审：UniFFI 生成胶水为独立审计边界）。`native/daemon` 仅允许 `native/daemon/src/directory_check.rs` 在 Windows 用 `GetFileInformationByHandleEx(FileIdInfo)`（不支持的卷回退 `GetFileInformationByHandle`）核对已确认目录的身份；`crates/*` 唯一例外仍为 `crates/app/src/app_icon.rs` 的 macOS `setApplicationIconImage(Some)` 单个调用（用户 2026-10-30 决定）。细则见 `rule://no-unsafe-in-rust`。
+Rust 默认安全：`unsafe`（块 / fn / impl / extern / 属性）仅限经审查、std 与现有直接依赖无**语义等价**安全替代的平台边界；必须 cfg + SAFETY + 最小范围 + 健全的安全接口 + RAII/线程归属，禁止 unsafe Send/Sync。不得为去 unsafe 破坏预分配、并发写、大卷空间或错误语义；`native/{api,protocol,nmh,mobile}` 与 `scripts/desktop-dev` 的项目源码保持零 unsafe（宏展开/依赖另审：UniFFI 生成胶水为独立审计边界）。`native/daemon` 仅允许 `native/daemon/src/directory_check.rs` 在 Windows 用 `GetFileInformationByHandleEx(FileIdInfo)`（不支持的卷回退 `GetFileInformationByHandle`）核对已确认目录的身份，以及与 agent 共用的 `native/windows_acl.rs` 收紧私有文件权限；`crates/*` 唯一例外仍为 `crates/app/src/app_icon.rs` 的 macOS `setApplicationIconImage(Some)` 单个调用（用户 2026-10-30 决定）。细则见 `rule://no-unsafe-in-rust`。
 
 ---
 

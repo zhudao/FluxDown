@@ -45,12 +45,12 @@ reqwest = { version = "0.12", default-features = false, features = ["stream", "r
 # 与 gpui-shell 同一 Longbridge `quickjs-jit` 分叉（rquickjs API；以 `rquickjs` 名引用）。禁止叠加
 # `rust-alloc` / `allocator`（`set_memory_limit` 会静默失效）；`parallel` 必带（Async* 的 Send/Sync）。
 # 不用 `full-async`：它带的 `dyn-load`（加载原生模块）引擎用不到，且依赖的 dlopen2 在 Android 上编译不过。
-rquickjs = { package = "quickjs-jit", version = "0.15.3", features = ["futures", "parallel"], optional = true }
+rquickjs = { package = "quickjs-jit", version = "0.15.5", features = ["futures", "parallel"], optional = true }
 serde = { version = "1.0.219", features = ["derive"] }
 serde_json = "1"
 sha1 = "0.10"
 sha2 = "0.10"
-sqlx = { version = "0.9", default-features = false, features = ["derive", "runtime-tokio", "tls-rustls-ring-webpki", "sqlite", "postgres", "any"] }
+sqlx = { version = "0.9", default-features = false, features = ["derive", "runtime-tokio", "tls-rustls-aws-lc-rs", "sqlite", "postgres", "any"] }
 suppaftp = { version = "6", default-features = false }
 tempfile = { version = "3.27", optional = true }
 thiserror = "2.0"
@@ -68,7 +68,7 @@ psl = "2.1.245"
 ed25519-dalek = { version = "3", default-features = false, features = ["fast"], optional = true }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 file-format = { version = "0.29", default-features = false, features = ["reader-zip", "reader-mp4", "reader-ebml", "reader-cfb", "reader-exe", "reader-txt"], optional = true }
-rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "aws_lc_rs"] }
 rustls-native-certs = "0.8"
 webpki-roots = "1"
 chacha20poly1305 = "0.10.1"
@@ -99,7 +99,7 @@ russh-sftp = { version = "4.0.0", default-features = false }
 
 # quickjs-jit 没有 Android / iOS 的预生成绑定，编译时由 bindgen 生成（用 NDK / Xcode 自带的 libclang）。
 [target.'cfg(any(target_os = "android", target_os = "ios"))'.dependencies]
-rquickjs = { package = "quickjs-jit", version = "0.15.3", features = ["bindgen"], optional = true }
+rquickjs = { package = "quickjs-jit", version = "0.15.5", features = ["bindgen"], optional = true }
 
 [dev-dependencies]
 http = "1.4.0"

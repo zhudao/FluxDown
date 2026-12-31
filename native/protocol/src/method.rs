@@ -28,6 +28,8 @@ pub const DAEMON_TASK_ACTIVITY: &str = "daemon.task.activity";
 /// 单任务速度历史（`TaskSpeedHistoryQuery` → `Option<TaskSpeedHistoryDto>`）。
 pub const DAEMON_TASK_SPEED_HISTORY: &str = "daemon.task.speedHistory";
 pub const DAEMON_TASK_CREATE: &str = "daemon.task.create";
+/// Explicit single-stream recording. Never fall back to ordinary creation.
+pub const DAEMON_TASK_RECORD_FLV: &str = "daemon.task.recordFlv";
 /// Read-only duplicate URL and target checks for a single draft.
 pub const DAEMON_TASK_PREFLIGHT_CREATE: &str = "daemon.task.preflightCreate";
 /// Replay a failed HTML response as a new task (`{taskId}` → `CreatedTask`).
@@ -470,6 +472,10 @@ pub const AGENT_PRIVATE_PLUGIN_LIST: &str = "agent.privatePlugin.list";
 /// `PrivatePluginInstallRequest` → `InstalledPlugin`：download 票据 → 拉包 → sha256 钉住 →
 /// daemon blob → `daemon.plugin.installPrivate`。
 pub const AGENT_PRIVATE_PLUGIN_INSTALL: &str = "agent.privatePlugin.install";
+/// `{ have?: { official?, community?, revocations? } }` → `{ official, community, revocations, status }`：
+/// FluxCloud 的嗅探规则与吊销列表，供移动端内置浏览器使用（浏览器扩展经 NMH 取同一份缓存）。
+/// 只给出比 `have` 序号新的文档，其余为 null；立即返回已有缓存，到期时在后台刷新。
+pub const AGENT_SNIFF_RULES_QUERY: &str = "agent.sniffRules.query";
 /// FluxCloud 主题市场：已上架主题 → `CloudThemeListDto`（公开，免登录）。
 pub const AGENT_CLOUD_THEME_LIST: &str = "agent.cloudTheme.list";
 /// `CloudThemeGetParams` → `CloudThemeContentDto`：已上架主题与其原文（公开，免登录）。
@@ -693,6 +699,7 @@ pub const ALL_METHODS: &[&str] = &[
     DAEMON_TASK_ACTIVITY,
     DAEMON_TASK_SPEED_HISTORY,
     DAEMON_TASK_CREATE,
+    DAEMON_TASK_RECORD_FLV,
     DAEMON_TASK_CREATE_FROM_TORRENT,
     DAEMON_TASK_CREATE_FROM_TORRENT_URL,
     DAEMON_TASK_PREFLIGHT_CREATE,
@@ -952,6 +959,7 @@ pub const ALL_METHODS: &[&str] = &[
     AGENT_PLUGIN_FAVORITE_SET,
     AGENT_PRIVATE_PLUGIN_LIST,
     AGENT_PRIVATE_PLUGIN_INSTALL,
+    AGENT_SNIFF_RULES_QUERY,
     AGENT_CLOUD_THEME_LIST,
     AGENT_CLOUD_THEME_GET,
     AGENT_CLOUD_THEME_SHARE,

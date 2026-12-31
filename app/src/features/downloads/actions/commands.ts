@@ -171,6 +171,7 @@ export async function toggleBoost(task: TaskDto): Promise<boolean> {
 
 /** 有文件或下到一半的数据会被删掉时先确认；都没有就直接开始。主机现在不会下载的先排除，并说明原因。 */
 export async function redownloadTasks(tasks: readonly TaskDto[]): Promise<boolean> {
+  if (tasks.some((task) => task.recordFlv)) return false;
   const host = session.current();
   const { ready, skipped } = split(tasks, taskBlock);
   if (ready.some((task) => hasFile(task) || hasPartial(task))) {
@@ -324,19 +325,22 @@ export function canPauseAll(): boolean {
   return transfers.ids().length > 0 || queues.someStartable(pausable);
 }
 
-/** 没有正在下载的也照样发：主机可能还有等着自动重试的任务要停下。 */
-export async function pauseAll(): Promise<boolean> {
+/**
+ * 没有正在下载的也照样发：主机可能还有等着自动重试的任务要停下。
+ * 列表在眼前时结果看得见；看不见列表的入口（搜索）给 `announce`，写明停下了几个。
+ */
+export async function pauseAll({ announce = false }: { announce?: boolean } = {}): Promise<boolean> {
   const host = session.current();
   const tasks = tasksOf(host);
-  const some = tasks.some(pausable);
-  // 主机把已完成但还在工作的任务也一并停下，只有它们时要说一声。
-  const working = some ? 0 : tasks.filter(seeding).length;
+  // 主机把已完成但还在工作的任务也一并停下，只有它们时总要说一声。
+  const quiet = !announce && tasks.some(pausable);
+  const stopping = quiet ? 0 : tasks.filter((task) => pausable(task) || seeding(task)).length;
   Haptics.impact("light");
   expectMoves("all");
   const sent = report(await attempt(1, host.rpc.daemon.task.pauseAll), () => "", { host: nameOf(host) });
-  if (!sent || some) return sent;
-  toast.show({ text: working > 0 ? t("appPausedCount", { n: working }) : t("appPauseAllNone") });
-  return working > 0;
+  if (!sent || quiet) return sent;
+  toast.show({ text: stopping > 0 ? t("appPausedCount", { n: stopping }) : t("appPauseAllNone") });
+  return stopping > 0;
 }
 
 /**

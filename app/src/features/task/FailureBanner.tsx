@@ -1,7 +1,7 @@
 // 失败的任务：原因、能做什么与对应的按钮。「重试」是下方的主按钮，这里不重复；
 // 换链接、改请求头、改线程数直接在横幅下面展开，不用去别的分段里找。
 import type { JSX } from "nsh";
-import { computed, View } from "nsh";
+import { computed, signal, View } from "nsh";
 import { t } from "../../i18n";
 import { isReplaceableUrl, sourcePageUrl } from "../../shared/downloads";
 import { TASK_STATUS, type TaskEditCapabilities } from "../../shared/protocol";
@@ -11,6 +11,7 @@ import type { EditKey } from "./editing";
 import { LinkEditor, RequestEditor, ThreadsEditor } from "./editors";
 import { explainFailure, type Fix, HOST_TEXT_HIDDEN } from "./failure";
 import { copyText } from "./fields";
+import { isOpenRecording } from "./rules";
 import { useTaskScope } from "./scope";
 import { useCard } from "./useCard";
 import { useFolderChange } from "./useFolderChange";
@@ -33,8 +34,13 @@ function Explained(props: { taskId: string; message: string }): JSX.Element {
   );
   const failure = computed(() => explainFailure(props.message, card()));
   const folder = useFolderChange(() => props.taskId);
+  const redownloading = signal(false);
 
-  const supports = (capability: keyof TaskEditCapabilities) => editable.snapshot()?.capabilities[capability] !== false;
+  const locked = () => {
+    const dto = data.task(props.taskId);
+    return dto !== undefined && isOpenRecording(dto);
+  };
+  const supports = (capability: keyof TaskEditCapabilities) => !locked() && editable.snapshot()?.capabilities[capability] !== false;
   /** 就地编辑的按钮。属性还没取到时先不能点；取不到时不给，原因与重试在下面的分段里。 */
   const edit = (capability: keyof TaskEditCapabilities, key: EditKey, label: string, icon: IconName): ButtonAction | null => {
     const loading = editable.snapshot() === null;
@@ -43,7 +49,7 @@ function Explained(props: { taskId: string; message: string }): JSX.Element {
   };
   const buttons: Record<Fix, () => ButtonAction | null> = {
     link: () =>
-      isReplaceableUrl(data.task(props.taskId)?.url ?? "")
+      !locked() && isReplaceableUrl(data.task(props.taskId)?.url ?? "")
         ? { label: t("webChangeUrl"), icon: "link", disabled: data.readonly(), onPress: () => slot.open("link", "banner") }
         : null,
     request: () => edit("request", "request", t("appFailEditRequest"), "pencil"),
@@ -63,7 +69,19 @@ function Explained(props: { taskId: string; message: string }): JSX.Element {
       const dto = data.task(props.taskId);
       const action = taskAction("redownload");
       if (dto === undefined || action?.state([dto]) !== "ready") return null;
-      return { label: t("redownloadTask"), icon: "rotate-ccw", disabled: data.readonly(), onPress: () => void action.run([dto]) };
+      const run = async () => {
+        if (redownloading()) return;
+        redownloading.set(true);
+        await action.run([dto]);
+        redownloading.set(false);
+      };
+      return {
+        label: t("redownloadTask"),
+        icon: "rotate-ccw",
+        busy: redownloading(),
+        disabled: data.readonly(),
+        onPress: () => void run(),
+      };
     },
     source: () => {
       const dto = data.task(props.taskId);

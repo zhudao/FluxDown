@@ -456,7 +456,8 @@ enum StartOrigin {
 struct PreludeCtx {
     global: FileExistsBehavior,
     protocol: DownloadProtocol,
-    html_only: bool,
+    // HTML snapshots and explicit FLV recordings never replace or adopt an existing file.
+    dedup_only: bool,
     origin: StartOrigin,
 }
 
@@ -579,6 +580,7 @@ struct QueuedTask {
     /// File size hint from the browser extension. 0 = no hint / use probe.
     hint_file_size: i64,
     hls_hint: bool,
+    record_flv: bool,
     /// Raw .torrent file bytes (empty for magnet/HTTP/FTP tasks).
     torrent_file_bytes: Vec<u8>,
     /// Per-task proxy URL override (e.g. "socks5://user:pass@host:port").
@@ -825,7 +827,7 @@ pub struct DownloadManager {
     replayable_requests: HashMap<String, ReplayableRequest>,
     /// 未完成任务的 HLS 会话 Cookie：有的站点只下发一次，暂停后继续仍要带上。
     /// 完成、删除或换源时清除，不落库。
-    hls_sessions: HashMap<String, launch::RetainedSession>,
+    hls_sessions: HashMap<String, crate::request_spec::SessionCookies>,
     /// 浏览器代管下载（POST / blob: / data:）：浏览器用已收到的响应流/内存数据
     /// 落盘，引擎镜像进度并在落盘后原子移入保存目录（不二次提交请求）。
     browser_hosted_tasks: HashMap<String, BrowserHostedTask>,
@@ -1623,7 +1625,24 @@ impl DownloadManager {
         if t.file_name == new_name {
             return Ok(());
         }
-        if self.relocation_pending(task_id).await {
+        if (t.status != 3
+            && (t.record_flv
+                || deletion::RecordingPartial::blocks_move(
+                    &self
+                        .db
+                        .load_cleanup_task(task_id)
+                        .await
+                        .map_err(|e| format!("db: {e:#}"))?
+                        .ok_or("not-found")?,
+                )))
+            || self
+                .db
+                .recording_journal(task_id)
+                .await
+                .map_err(|e| e.to_string())?
+                .is_some()
+            || self.relocation_pending(task_id).await
+        {
             return Err("edit-busy".into());
         }
         self.rename_stopped_task(t, new_name).await

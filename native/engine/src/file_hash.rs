@@ -117,7 +117,7 @@ pub(crate) struct VerifiedFile {
 }
 
 /// 只有属性变了时最多重读几遍。
-const MAX_REREADS: u32 = 2;
+pub(crate) const MAX_REREADS: u32 = 2;
 
 pub(crate) fn hash_verified_file(
     path: &Path,
@@ -292,6 +292,149 @@ impl VerifiedFile {
     }
 }
 
+/// 已打开文件的创建时间；文件系统或内核不提供时返回 `None`。
+///
+/// Linux 直接调用 statx：标准库只在 glibc 上读取它，musl 构建（服务端、NAS 与 Docker 包）的
+/// `Metadata::created()` 恒为 `Unsupported`。两种构建取到的值相同，断点可以互认。
+pub(crate) fn birthtime(file: &fs::File) -> std::io::Result<Option<std::time::SystemTime>> {
+    #[cfg(test)]
+    if hidden_birthtime::contains(file)? {
+        return Ok(None);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::io::Errno;
+        match linux_birth(file, Path::new(""), rustix::fs::AtFlags::EMPTY_PATH) {
+            // 4.11 以前的内核没有 statx；旧容器运行时的 seccomp 会用 EPERM 拒绝它。
+            Err(Errno::NOSYS | Errno::PERM | Errno::OPNOTSUPP) => Ok(None),
+            birth => Ok(birth?),
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        match file.metadata()?.created() {
+            Ok(time) => Ok(Some(time)),
+            Err(error) if error.kind() == std::io::ErrorKind::Unsupported => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// inode 和设备号是否会在首次写入或重新挂载后变化，因而不能单独证明文件换没换。
+///
+/// FAT / exFAT 的盘上没有 inode：macOS 取起始簇号，写入首个字节就变；Linux 在加载时临时分配，
+/// 重新挂载就变。FUSE 与 SMB 的编号可能同样是临时的。取不到创建时间（Android、旧内核）时也没有
+/// 可靠身份。返回 `true` 时调用方须改按完整内容核对。Windows 恒为 `false`。
+pub(crate) fn volatile_file_ids(file: &fs::File) -> std::io::Result<bool> {
+    if !cfg!(unix) {
+        return Ok(false);
+    }
+    if birthtime(file)?.is_none() {
+        return Ok(true);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Ok(volatile_ids_on_linux(i128::from(
+            rustix::fs::fstatfs(file)?.f_type,
+        )))
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Ok(volatile_ids_on_macos(
+            &rustix::fs::fstatfs(file)?.f_fstypename,
+        ))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        Ok(false)
+    }
+}
+
+/// 见 [`volatile_file_ids`]；路径不存在时返回错误。
+pub(crate) async fn volatile_path_ids(path: &Path) -> std::io::Result<bool> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || volatile_file_ids(&fs::File::open(path)?))
+        .await
+        .map_err(std::io::Error::other)?
+}
+
+#[cfg(target_os = "linux")]
+fn volatile_ids_on_linux(filesystem: i128) -> bool {
+    const FUSE_SUPER_MAGIC: i128 = 0x6573_5546;
+    const CIFS_SUPER_MAGIC: i128 = 0xFF53_4D42;
+    const SMB2_SUPER_MAGIC: i128 = 0xFE53_4D42;
+    // 32 位平台的 `f_type` 有符号，高位为 1 的值会读成负数。
+    let filesystem = filesystem & 0xFFFF_FFFF;
+    !birth_identifies_directory(filesystem)
+        || matches!(
+            filesystem,
+            FUSE_SUPER_MAGIC | CIFS_SUPER_MAGIC | SMB2_SUPER_MAGIC
+        )
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn volatile_ids_on_macos(filesystem: &[std::ffi::c_char]) -> bool {
+    // macFUSE 会在类型后面附上具体文件系统名，只比较前缀。
+    let starts = |name: &[u8]| {
+        filesystem.len() >= name.len()
+            && filesystem
+                .iter()
+                .zip(name)
+                .all(|(unit, byte)| unit.to_ne_bytes()[0] == *byte)
+    };
+    !birth_identifies_directory_on(filesystem)
+        || [&b"smbfs"[..], b"macfuse", b"osxfuse"]
+            .into_iter()
+            .any(starts)
+}
+
+/// 测试里让指定文件表现得像在不提供创建时间的系统上。
+#[cfg(test)]
+pub(crate) mod hidden_birthtime {
+    use super::PersistentFileVersion;
+    use std::sync::{Mutex, PoisonError};
+
+    static FILES: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+    fn id(file: &std::fs::File) -> std::io::Result<Option<(u64, u64)>> {
+        Ok(match PersistentFileVersion::of(file)? {
+            PersistentFileVersion::Unix { device, inode, .. } => Some((device, inode)),
+            PersistentFileVersion::Windows { .. } => None,
+        })
+    }
+
+    pub(super) fn contains(file: &std::fs::File) -> std::io::Result<bool> {
+        let id = id(file)?;
+        let files = FILES.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(id.is_some_and(|id| files.contains(&id)))
+    }
+
+    /// 离开作用域即撤销；须先于文件删除，以免 inode 复用影响并行测试。
+    #[cfg(unix)]
+    pub(crate) struct Hidden((u64, u64));
+
+    #[cfg(unix)]
+    pub(crate) fn hide(path: &std::path::Path) -> std::io::Result<Hidden> {
+        let id = id(&std::fs::File::open(path)?)?
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::Unsupported))?;
+        FILES
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(id);
+        Ok(Hidden(id))
+    }
+
+    #[cfg(unix)]
+    impl Drop for Hidden {
+        fn drop(&mut self) {
+            let mut files = FILES.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(index) = files.iter().position(|id| *id == self.0) {
+                files.swap_remove(index);
+            }
+        }
+    }
+}
+
 /// A durable file stamp; replacing a file or editing it in place need not
 /// change either its modification time or length.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -367,6 +510,25 @@ impl PersistentFileVersion {
             ) => (identity, len, modified) == (other_identity, other_len, other_modified),
             _ => false,
         }
+    }
+
+    /// 同一个对象，长度与修改时间都没变，最多改过属性：iOS 会给刚建的文件补文档编号，NAS 索引与
+    /// 备份软件会写扩展属性，都只动状态变更时间。内容是否没变由调用方另行保证。
+    pub(crate) fn same_media(&self, other: &Self) -> bool {
+        let identified = match self {
+            Self::Unix { inode, .. } => *inode != 0,
+            Self::Windows { identity, .. } => identity.1 != 0 || identity.2 != 0,
+        };
+        self == other || (identified && self.same_after_rename(other))
+    }
+
+    /// A remount may change the device number, never the inode or length.
+    /// This is only a candidate; callers must also verify birthtime and bytes.
+    pub(crate) fn remount_candidate(&self, other: &Self) -> bool {
+        matches!((self, other), (
+            Self::Unix { device, inode, len, .. },
+            Self::Unix { device: other_device, inode: other_inode, len: other_len, .. }
+        ) if device != other_device && *inode != 0 && inode == other_inode && len == other_len)
     }
 
     pub(crate) async fn capture(path: &Path) -> std::io::Result<Option<Self>> {
@@ -607,18 +769,18 @@ fn birth_identifies_directory_on(filesystem: &[std::ffi::c_char]) -> bool {
     !is(b"msdos") && !is(b"exfat")
 }
 
-/// 直接 statx 取 BTIME；文件系统不提供时返回 `None`。
+/// 直接 statx 取 BTIME；文件系统不提供时为 `Ok(None)`。
 #[cfg(target_os = "linux")]
 fn linux_birth(
     base: impl rustix::fd::AsFd,
     path: &Path,
     flags: rustix::fs::AtFlags,
-) -> Option<std::time::SystemTime> {
+) -> rustix::io::Result<Option<std::time::SystemTime>> {
     use rustix::fs::{StatxFlags, statx};
     use std::time::{Duration, SystemTime};
-    let stat = statx(base, path, flags, StatxFlags::BTIME).ok()?;
+    let stat = statx(base, path, flags, StatxFlags::BTIME)?;
     if stat.stx_mask & StatxFlags::BTIME.bits() == 0 {
-        return None;
+        return Ok(None);
     }
     let birth = stat.stx_btime;
     let seconds = Duration::from_secs(birth.tv_sec.unsigned_abs());
@@ -627,14 +789,17 @@ fn linux_birth(
     } else {
         SystemTime::UNIX_EPOCH.checked_add(seconds)
     };
-    base?.checked_add(Duration::from_nanos(u64::from(birth.tv_nsec)))
+    let nanos = Duration::from_nanos(u64::from(birth.tv_nsec));
+    Ok(base.and_then(|time| time.checked_add(nanos)))
 }
 
 /// 普通文件的创建时间，不跟随符号链接；`meta` 是同一路径刚读到的元数据。
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn file_birth(path: &Path, meta: &fs::Metadata) -> Option<std::time::SystemTime> {
     #[cfg(target_os = "linux")]
-    if let Some(birth) = linux_birth(rustix::fs::CWD, path, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+    if let Ok(Some(birth)) =
+        linux_birth(rustix::fs::CWD, path, rustix::fs::AtFlags::SYMLINK_NOFOLLOW)
+    {
         return Some(birth);
     }
     #[cfg(not(target_os = "linux"))]
@@ -651,7 +816,7 @@ pub fn directory_birth(file: &fs::File) -> Option<std::time::SystemTime> {
         if !birth_identifies_directory(i128::from(rustix::fs::fstatfs(file).ok()?.f_type)) {
             return None;
         }
-        if let Some(birth) = linux_birth(file, Path::new(""), rustix::fs::AtFlags::EMPTY_PATH) {
+        if let Ok(Some(birth)) = linux_birth(file, Path::new(""), rustix::fs::AtFlags::EMPTY_PATH) {
             return Some(birth);
         }
     }
@@ -720,7 +885,9 @@ fn linux_directory_media(file: &fs::File) -> DirectoryMedia {
             .flatten()
             .find_map(|dir| fs::read_to_string(dir.join("diskseq")).ok())?;
         // Not `meta.created()`: std lacks it on musl, which the server release uses.
-        let mounted = linux_birth(file, Path::new(""), rustix::fs::AtFlags::EMPTY_PATH);
+        let mounted = linux_birth(file, Path::new(""), rustix::fs::AtFlags::EMPTY_PATH)
+            .ok()
+            .flatten();
         attachment_token(&boot, &sequence, mounted)
     };
     attached().map_or(DirectoryMedia::Unverifiable, DirectoryMedia::Attached)
@@ -906,6 +1073,48 @@ mod tests {
         assert!(!super::volatile_directory_ids(0xEF53, 8));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_disks_with_volatile_file_ids_are_recognised() {
+        for kind in [
+            0x4d44,
+            0x2011_BAB0,
+            0x6573_5546,
+            0xFF53_4D42,
+            0xFE53_4D42,
+            // `f_type` read as a signed 32-bit value.
+            i128::from(0xFF53_4D42_u32.cast_signed()),
+        ] {
+            assert!(super::volatile_ids_on_linux(kind), "{kind:x}");
+        }
+        for kind in [0xEF53, 0x9123_683E, 0x5846_5342, 0x0102_1994] {
+            assert!(!super::volatile_ids_on_linux(kind), "{kind:x}");
+        }
+    }
+
+    #[test]
+    fn macos_disks_with_volatile_file_ids_are_recognised() {
+        let field = |name: &[u8]| {
+            let mut field = [0; 16];
+            for (unit, byte) in field.iter_mut().zip(name) {
+                *unit = std::ffi::c_char::from_ne_bytes([*byte]);
+            }
+            field
+        };
+        for name in [
+            &b"msdos"[..],
+            b"exfat",
+            b"smbfs",
+            b"macfuse",
+            b"osxfuse_ntfs",
+        ] {
+            assert!(super::volatile_ids_on_macos(&field(name)));
+        }
+        for name in [&b"apfs"[..], b"hfs", b"nfs"] {
+            assert!(!super::volatile_ids_on_macos(&field(name)));
+        }
+    }
+
     #[test]
     fn macos_fat_creation_time_never_identifies_a_directory() {
         // 与 `f_fstypename` 一样定长，NUL 之后的内容不参与比较。
@@ -1082,6 +1291,16 @@ mod tests {
             assert_eq!(hex, expected, "{algorithm:?}");
             assert_eq!(hex.len(), algorithm.hex_len());
         }
+    }
+
+    /// musl 与 glibc 构建必须取到同一个创建时间，否则换包后断点对不上。
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[test]
+    fn statx_birthtime_matches_the_standard_library() {
+        let (_dir, path) = temp_file(b"abc");
+        let file = std::fs::File::open(&path).expect("open");
+        let expected = file.metadata().expect("stat").created().ok();
+        assert_eq!(super::birthtime(&file).expect("statx"), expected);
     }
 
     /// 取消即停；文件不存在或是目录（多文件产物）不可哈希。

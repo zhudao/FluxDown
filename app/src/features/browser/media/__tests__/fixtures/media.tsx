@@ -1,5 +1,6 @@
 // 测试用界面：真实的壳层与浏览器；新建下载只列出收到的链接，按「开始」算建好任务。
-import { signal } from "nsh";
+import { host, signal } from "nsh";
+import { session } from "../../../../../store";
 import { boot } from "../../../../../shell/boot";
 import { browserAvailable, openInBrowser, registerSheet, registerTab, settleCapture } from "../../../../../shell";
 import { Button, Page, Sheet, Text } from "../../../../../ui";
@@ -11,7 +12,7 @@ const answers = signal<readonly string[]>([]);
 /** 网页在同一刻要求了三次；框开着时，测试发的组件事件要等它关了才送到，只能在这里连着发。 */
 function askThreeTimes(): void {
   for (const [id, appLabel] of [["x1", "微信"], ["x2", "微信"], ["x3", "应用商店"]] as const) {
-    askExternal("tab", { id, url: "weixin://dl/business/", appLabel, mainFrame: true }, (allow) => {
+    askExternal("tab", { id, url: "weixin://dl/business/", appLabel, mainFrame: true, byUser: false }, (allow) => {
       answers.update((list) => [...list, `${id} ${allow ? "打开" : "不打开"}`]);
     });
   }
@@ -45,4 +46,5 @@ registerSheet("newTask", (props) => {
 });
 registerBrowser();
 
+host.on("test.switchHost", (hostId) => void session.switchTo(String(hostId)));
 void boot();

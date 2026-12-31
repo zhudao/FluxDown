@@ -1,7 +1,7 @@
 // 登记任务动作：出现在哪里、什么时候能用、不能用时的原因。列表、多选、详情页都从登记表取。
 import { launch } from "../../../bridge";
 import { t } from "../../../i18n";
-import { canRename, isBtUrl } from "../../../shared/downloads";
+import { canRename, isBtUrl, isRecording } from "../../../shared/downloads";
 import type { TaskDto } from "../../../shared/protocol";
 import {
   registerTaskAction,
@@ -14,6 +14,7 @@ import {
 import { session, taskView } from "../../../store";
 import type { IconName } from "../../../ui";
 import { awaitsRetry } from "../../task/model";
+import { isOpenRecording } from "../../task/rules";
 import { pauseTasks, redownloadTasks, resumeTasks, toggleBoost } from "./commands";
 import {
   copyLinks,
@@ -74,7 +75,7 @@ const unfinished = (task: TaskDto): boolean => stateOf(task) !== "completed";
 
 // —— 与状态对应的那一个动作 ——
 
-type Main = "open" | "pause" | "resume" | "retry" | "redownload";
+type Main = "open" | "pause" | "stopRecording" | "resume" | "retry" | "redownload";
 
 /** 列表行右侧与详情页主按钮；没有合适的动作时为 `null`（如另一台主机上已完成的任务）。 */
 function mainOf(task: TaskDto): Main | null {
@@ -87,15 +88,25 @@ function mainOf(task: TaskDto): Main | null {
     case "failed":
       return browserOnly(task) ? null : "retry";
     default:
-      return "pause";
+      return recording(task) ? "stopRecording" : "pause";
   }
 }
+
+const recording = (task: TaskDto): boolean => {
+  const view = taskView(task.taskId);
+  return view !== undefined && isRecording(view);
+};
+const pauseLabel = (tasks: readonly TaskDto[]): string => {
+  const active = tasks.filter(pausable);
+  return t(active.length > 0 && active.every(recording) ? "stopAndSaveRecording" : "pause");
+};
 
 const openLabel = (task: TaskDto): string => (task.isDirectory ? t("openFileFolder") : t("openFile"));
 
 const MAIN: Record<Main, { icon: IconName; label: (task: TaskDto) => string; run: (task: TaskDto) => Promise<boolean> }> = {
   open: { icon: "external-link", label: openLabel, run: openTask },
   pause: { icon: "pause", label: () => t("pause"), run: (task) => pauseTasks([task]) },
+  stopRecording: { icon: "square-check", label: () => t("stopAndSaveRecording"), run: (task) => pauseTasks([task]) },
   resume: { icon: "play", label: () => t("resume"), run: (task) => resumeTasks([task]) },
   retry: { icon: "rotate-cw", label: () => t("mobileRetry"), run: (task) => resumeTasks([task]) },
   redownload: { icon: "refresh-cw", label: () => t("redownloadTask"), run: (task) => redownloadTasks([task]) },
@@ -115,7 +126,7 @@ const main: TaskActionEntry = {
     const action = mainOf(task);
     if (action === null) return "hidden";
     if (action === "open") return "ready";
-    return onHost(action === "pause" ? "ready" : unlessBlocked([task]));
+    return onHost(action === "pause" || action === "stopRecording" ? "ready" : unlessBlocked([task]));
   }),
   run: (tasks) => mainLook(tasks).run(tasks[0]!),
 };
@@ -200,8 +211,8 @@ const pause: TaskActionEntry = {
   order: 1,
   places: { list: "menu", selection: "bar" },
   swipe: true,
-  icon: () => "pause",
-  label: () => t("pause"),
+  icon: (tasks) => { const active = tasks.filter(pausable); return active.length > 0 && active.every(recording) ? "square-check" : "pause"; },
+  label: pauseLabel,
   state: (tasks) => onHost(readyIf(tasks.some(pausable))),
   run: (tasks) => pauseTasks(tasks),
 };
@@ -254,7 +265,7 @@ const limit: TaskActionEntry = {
   places: { list: "menu", detail: "menu" },
   icon: () => "gauge",
   label: () => t("speedLimitTitle"),
-  state: single((task) => onHost(readyIf(unfinished(task)))),
+  state: single((task) => onHost(readyIf(unfinished(task) && !isOpenRecording(task)))),
   run: (tasks) => present({ name: "taskLimit", taskId: tasks[0]!.taskId }),
 };
 
@@ -268,7 +279,7 @@ const rename: TaskActionEntry = {
   icon: () => "pencil",
   label: () => t("renameTask"),
   state: single((task) => {
-    if (task.fileName === "" || task.fileMissing || isBtUrl(task.url)) return "hidden";
+    if (task.fileName === "" || task.fileMissing || isBtUrl(task.url) || isOpenRecording(task)) return "hidden";
     const view = taskView(task.taskId);
     return onHost(view !== undefined && canRename(view) ? "ready" : { reason: t("appRenamePauseFirst") });
   }),
@@ -282,8 +293,8 @@ const redownload: TaskActionEntry = {
   places: { list: "menu", selection: "menu" },
   icon: () => "refresh-cw",
   label: () => t("redownloadTask"),
-  state: (tasks) => onHost(unlessBlocked(tasks.filter(redownloadable))),
-  run: (tasks) => redownloadTasks(tasks.filter(redownloadable)),
+  state: (tasks) => tasks.some((task) => task.recordFlv) ? "hidden" : onHost(unlessBlocked(tasks.filter(redownloadable))),
+  run: (tasks) => tasks.some((task) => task.recordFlv) ? Promise.resolve(false) : redownloadTasks(tasks.filter(redownloadable)),
 };
 
 const copyName: TaskActionEntry = {

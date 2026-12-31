@@ -1,12 +1,13 @@
 // 一个已安装插件（路由 `plugin`）：状态与原因、主操作、启停、设置、登录、权限与访问的网站、
 // 解析冲突、分类规则库、云同步、操作记录与反馈、卸载。
 import type { JSX } from "nsh";
-import { computed, untracked, View } from "nsh";
+import { computed, signal, untracked, View } from "nsh";
 import { type MessageKey, t, translate } from "../../../i18n";
 import { pluginDiagnostic, riskOf, yankedLabelKey } from "../../../shared/plugins";
 import { activeSettingsViewOf, activityViews, hasPluginSettings, windowViews } from "../../../shared/pluginView";
 import type { PluginDto } from "../../../shared/protocol";
 import { openOutside, router, usePageActive, usePageHost, useClosePage } from "../../../shell";
+import { LOCAL_HOST_ID } from "../../../bridge";
 import { Banner, Button, Card, EmptyState, Icon, Row, Section, StatusDot, Text } from "../../../ui";
 import { HostSettings } from "../../settings/HostSettings";
 import { HostSettingsPage } from "../../settings/services/rows";
@@ -21,6 +22,7 @@ import { openPluginFeedback } from "./feedback";
 import { PermissionList, RiskBadge } from "./permissions";
 import { PluginArchiveRules } from "./PluginArchiveRules";
 import { PluginConflicts } from "./PluginConflicts";
+import { phonePageScripts } from "./phoneScripts";
 import { PluginLogin } from "./PluginLogin";
 import { PluginSettings } from "./PluginSettings";
 import { PluginSync } from "./PluginSync";
@@ -53,6 +55,8 @@ function PluginPage(props: { identity: string }): JSX.Element {
 function Loaded(props: { plugin: PluginDto; market: HostMarket }): JSX.Element {
   const host = usePageHost();
   const identity = untracked(() => props.plugin.identity);
+  // 装在别的主机上的插件不在这部手机的浏览器里运行，不给开关。
+  const phone = host.hostId === LOCAL_HOST_ID ? (phonePageScripts() ?? undefined) : undefined;
   const close = useClosePage();
   const state = () => pluginState(props.plugin);
   const failed = () => props.plugin.loadStatus === "Failed";
@@ -63,8 +67,26 @@ function Loaded(props: { plugin: PluginDto; market: HostMarket }): JSX.Element {
   const settingsView = () => activeSettingsViewOf(props.plugin);
   const openView = (view: string) => router.push({ name: "pluginView", identity, view });
   const edits = createEdits(host, { describe: (error) => pluginFailureText(error, host.name()) });
+  const removing = signal(false);
   const uninstall = async () => {
-    if (await uninstallPlugin(host, untracked(() => props.plugin))) close();
+    if (untracked(removing)) return;
+    removing.set(true);
+    try {
+      if (await uninstallPlugin(host, untracked(() => props.plugin))) close();
+    } finally {
+      removing.set(false);
+    }
+  };
+  const asking = signal(false);
+  /** 查仓库地址要等网络。 */
+  const report = async () => {
+    if (untracked(asking)) return;
+    asking.set(true);
+    try {
+      await openPluginFeedback(untracked(() => props.plugin));
+    } finally {
+      asking.set(false);
+    }
   };
   return (
     <HostSettingsPage title={pluginName(props.plugin)}>
@@ -123,6 +145,7 @@ function Loaded(props: { plugin: PluginDto; market: HostMarket }): JSX.Element {
               <Row
                 title={command().label}
                 titleLines={2}
+                busy={command().busy()}
                 disabled={host.data.readonly()}
                 onPress={() => untracked(command).run()}
                 testID={`plugin-command-${command().id}`}
@@ -167,6 +190,7 @@ function Loaded(props: { plugin: PluginDto; market: HostMarket }): JSX.Element {
         permissions={props.plugin.permissions}
         hosts={props.plugin.networkHosts}
         pageScriptHosts={pageScriptSites(props.plugin)}
+        pageScriptControl={phone && (() => <phone.Control plugin={props.plugin} />)}
       />
 
       <PluginConflicts plugin={props.plugin} />
@@ -189,7 +213,8 @@ function Loaded(props: { plugin: PluginDto; market: HostMarket }): JSX.Element {
           description={t("appPluginFeedbackHint")}
           icon="message-square"
           accessory="external"
-          onPress={() => void openPluginFeedback(untracked(() => props.plugin))}
+          busy={asking()}
+          onPress={() => void report()}
           testID="plugin-feedback"
         />
       </Section>
@@ -200,6 +225,7 @@ function Loaded(props: { plugin: PluginDto; market: HostMarket }): JSX.Element {
         block
         variant="destructive"
         label={t("pluginUninstallTooltip")}
+        busy={removing()}
         disabled={host.data.readonly()}
         onPress={() => void uninstall()}
         testID="plugin-uninstall"
@@ -212,6 +238,7 @@ function Loaded(props: { plugin: PluginDto; market: HostMarket }): JSX.Element {
 function Summary(props: { plugin: PluginDto; market: HostMarket }): JSX.Element {
   const identity = untracked(() => props.plugin.identity);
   const state = () => pluginState(props.plugin);
+  props.market.showsFailure(() => identity, usePageActive());
   // 清单读不出来时没有版本号。
   const byline = () => [props.plugin.version && `v${props.plugin.version}`, props.market.authorOf(identity)].filter(Boolean).join(" · ");
   const diagnostic = () => {
@@ -257,7 +284,7 @@ function Summary(props: { plugin: PluginDto; market: HostMarket }): JSX.Element 
         </If>
       </Card>
       <If when={props.plugin.loadStatus === "Failed"}>
-        <Banner tone="error" title={t("pluginLoadStatusFailed")} message={diagnostic()} />
+        <Banner tone="error" title={diagnostic()} />
       </If>
       <If when={yanked()}>{(message) => <Banner tone="warning" title={message()} />}</If>
       <If when={props.market.failure(identity)}>{(message) => <Banner tone="error" title={message()} />}</If>

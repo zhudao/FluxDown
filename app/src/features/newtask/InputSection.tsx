@@ -14,6 +14,8 @@ export interface InputSectionProps {
   /** 恢复了上次的草稿；`trimmed` 表示有内容因为敏感没有存下来。 */
   restored: { trimmed: boolean } | null;
   input: (ref: InputRef) => void;
+  /** 用户改了输入框里的文字。 */
+  onEdit: () => void;
   onPaste: (text: string) => void;
   onClear: () => void;
   onPick: (source: NewTaskSource) => void;
@@ -29,8 +31,11 @@ export function InputSection(props: InputSectionProps): JSX.Element {
         rows={2}
         maxRows={3}
         value={props.form.text()}
-        onChange={(text) => props.form.setText(text)}
-        placeholder={t("appNewInputHint")}
+        onChange={(text) => {
+          props.onEdit();
+          props.form.setText(text);
+        }}
+        placeholder={t(props.form.recordFlv() ? "downloadUrl" : "appNewInputHint")}
         hint={props.hint ?? undefined}
         autoFocus={props.autoFocus}
         readOnly={props.form.busy()}
@@ -62,7 +67,7 @@ export function InputSection(props: InputSectionProps): JSX.Element {
         )}
       </If>
       {/* 已经有链接时收起，半屏高度下也能看到「下载到」。 */}
-      <If when={newTaskSources().length > 0 && props.form.links().length === 0}>
+      <If when={!props.form.recordFlv() && newTaskSources().length > 0 && props.form.links().length === 0}>
         <View class="-ml-3 flex-row flex-wrap">
           <Each of={newTaskSources()} key={(source) => source.id}>
             {(source) => (

@@ -11,6 +11,7 @@ import {
   localFolderProblem,
   type NewTaskSource,
   newTaskSources,
+  newTaskNotice,
   openInBrowser,
   type PickedFiles,
   reasonOf,
@@ -26,7 +27,7 @@ import {
 } from "../../shell";
 import { hosts, prefs, session } from "../../store";
 import { logFailure } from "../../store/log";
-import { Banner, Button, type ButtonAction, isLargeText, keyboardHeight, Sheet } from "../../ui";
+import { Banner, Button, type ButtonAction, isLargeText, keyboardHeight, Row, Sheet } from "../../ui";
 import { ActionBar, ActionNotes, awaitedHost, LaterButton, movesLater, offersAgain } from "./ActionBar";
 import {
   acceptBatch,
@@ -92,8 +93,8 @@ const LISTED_DELAY_MS = 500;
 
 /** 去处、目录、分类、队列与选项都一样，放在一起不会改变任何一个链接的下载方式。 */
 function sameSettings({ seed, lost, capture }: BatchOrigin, now: FormSeed): boolean {
-  const settings = ({ destination, saveDir = null, category = null, queueId = null, options, owned = [] }: FormSeed) =>
-    JSON.stringify([destination, saveDir, category, queueId, { ...DEFAULT_OPTIONS, ...options }, owned]);
+  const settings = ({ destination, saveDir = null, category = null, queueId = null, options, owned = [], recordFlv = false }: FormSeed) =>
+    JSON.stringify([destination, saveDir, category, queueId, { ...DEFAULT_OPTIONS, ...options }, owned, recordFlv]);
   return lost.length === 0 && capture === null && settings(seed) === settings(now);
 }
 
@@ -230,6 +231,7 @@ export function NewTaskSheet(props: { params: Sheets["newTask"]; sheet: SheetCon
   effect(() => {
     late.pending();
     form.links();
+    form.recordFlv();
     form.files();
     form.text();
     form.options();
@@ -437,6 +439,12 @@ export function NewTaskSheet(props: { params: Sheets["newTask"]; sheet: SheetCon
     });
     // 主机很久不回应时用户可以先关掉面板，结果用提示说。
     const gone = !untracked(active);
+    if (outcome.kind === "recording-uncertain") {
+      settleSubmitted(gone);
+      announce = () => toast.show({ tone: "warning", text: t("recordHttpFlvReceiptLost") });
+      if (gone) announce(); else props.sheet.onClose();
+      return;
+    }
     if (outcome.kind === "listed") {
       duplicates.refresh();
       if (gone) {
@@ -686,6 +694,16 @@ export function NewTaskSheet(props: { params: Sheets["newTask"]; sheet: SheetCon
     props.sheet.onClose();
     openInBrowser(url);
   };
+  const HostNotice = newTaskNotice();
+  /** 任务要建在哪台主机上；发给只收链接的设备时为 null。 */
+  const taskHost = (): string | null => {
+    const destination = form.destination();
+    return destination.kind === "host" ? destination.hostId : null;
+  };
+  const openHostSettings = (page: string) => {
+    const hostId = untracked(taskHost);
+    if (hostId !== null) void leaveForSettings({ kind: "settings", hostId, page });
+  };
   const showTask = (taskId: string) => {
     props.sheet.onClose();
     router.open({ name: "task", taskId }, "downloads");
@@ -796,6 +814,7 @@ export function NewTaskSheet(props: { params: Sheets["newTask"]; sheet: SheetCon
           input={(ref) => {
             input = ref;
           }}
+          onEdit={() => hint.set(null)}
           onPaste={(text) => {
             hint.set(null);
             fill(text);
@@ -803,6 +822,16 @@ export function NewTaskSheet(props: { params: Sheets["newTask"]; sheet: SheetCon
           onClear={clear}
           onPick={(source) => void pick(source)}
         />
+        <If when={capture === null && (form.recordFlv() || (form.isEmpty() && form.destination().kind === "host"))}>
+          <Row title={t("recordHttpFlv")} description={t("recordHttpFlvHint")} disabled={form.busy() || !form.isEmpty()} testID="new-record-flv" toggle={{
+            checked: form.recordFlv(),
+            onChange: (on) => {
+              form.recordFlv.set(on);
+              // 录制建好即开始，之后不接受修改：先填的计划时间与限速不能留下。
+              if (on) form.setOptions({ startAt: 0, limitBps: 0 });
+            },
+          }} />
+        </If>
         <If when={typing()}>{notes()}</If>
         <If when={movesLater() && files.checking() === null}>
           <LaterButton form={form} onLater={() => go(true)} />
@@ -819,6 +848,14 @@ export function NewTaskSheet(props: { params: Sheets["newTask"]; sheet: SheetCon
           <Banner tone="success" title={t("appNewLateTitle")} message={late.notes().join("\n")} onClose={late.dismiss} />
         </If>
         <DeliveryNotes form={form} />
+        {HostNotice === undefined ? null : (
+          <HostNotice
+            hostId={taskHost()}
+            data={taskHost() === null ? null : form.target.data()}
+            separateAudio={form.links().some((link) => link.audioUrl !== null)}
+            openSettings={launch.surface === "capture" ? undefined : openHostSettings}
+          />
+        )}
         <UnusedText issues={unused} />
         <ResultsSection form={form} duplicates={duplicates} onBrowse={launch.surface === "capture" ? undefined : browse} />
         <SummaryRows form={form} />
