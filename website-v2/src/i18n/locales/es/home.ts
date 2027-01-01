@@ -10,6 +10,8 @@ export default {
   hero: {
     badge: "Novedad",
     badgeText: "Protección contra sanguijuelas en BT y reglas de proxy por sitio",
+    newYear: "Happy New Year",
+    newYearHint: "Tap for fireworks",
     titleA: "Descarga cualquier cosa.",
     titleB: "Rápidamente, de forma nativa.",
     lede: "FluxDown es un gestor de descargas con renderizado por GPU y motor en Rust que divide, acelera y reanuda cada transferencia, desde HTTP y FTP hasta BitTorrent, eD2K, HLS y DASH. Gratuito, de código abierto, sin anuncios.",
@@ -156,7 +158,7 @@ export default {
   privacy: {
     eyebrow: "07 · Privado por defecto",
     title: "Tus descargas son <em>tuyas</em>.",
-    lede: "Sin cuenta, sin anuncios, sin seguimiento de lo que descargas. Los análisis de uso consisten en dos contadores anónimos: instalaciones y activos hoy; puedes desactivarlos. Cualquier otra cosa sale de tu máquina solo cuando activas una función que lo requiere.",
+    lede: "No account, no ads, no tracking of what you download. Usage analytics are two anonymous counters — installed, and active today — and you can switch them off. Anything else leaves your machine only when you sign in or use a feature that needs it.",
     items: [
       { k: "Primero local", v: "Las tareas, el historial y la configuración se almacenan en una base de datos SQLite local; los servidores pueden usar PostgreSQL." },
       { k: "Código abierto", v: "AGPL-3.0. Lee cada línea que interactúa con tu red." },
@@ -168,8 +170,8 @@ export default {
     rows: [
       { k: "aplicación_instalada", note: "una_vez", sent: true, v: "anónimo" },
       { k: "aplicación_activa", note: "diario", sent: true, v: "anónimo · se puede desactivar" },
-      { k: "historial_de_descargas", note: "", sent: false, v: "nunca" },
-      { k: "nombres_de_archivos_y_URLs", note: "", sent: false, v: "solo con las funciones de la nube que habilites" },
+      { k: "historial_de_descargas", note: "", sent: false, v: "never, except community acceleration records" },
+      { k: "nombres_de_archivos_y_URLs", note: "", sent: false, v: "only with cloud and acceleration features while signed in, and questions you ask the AI assistant" },
       { k: "evidencia de sanguijuela BT", note: "opción de suscripción", sent: false, v: "desactivado por defecto · sin nombres de archivos" },
       { k: "cuenta / identidad", note: "", sent: false, v: "no es obligatorio para descargar" },
       { k: "AI assistant", note: "only when you ask", sent: true, v: "your question and the task info it reads · nothing if you don't ask" },

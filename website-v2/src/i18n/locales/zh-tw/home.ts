@@ -10,6 +10,8 @@ export default {
   hero: {
     badge: "最新功能",
     badgeText: "BT 私下下載防護與網站專屬代理規則",
+    newYear: "Happy New Year",
+    newYearHint: "Tap for fireworks",
     titleA: "下載任何內容。",
     titleB: "原生快速。",
     lede: "FluxDown 是一款具備 Rust 引擎、採用 GPU 繪製的下載管理員，能將每次傳輸進行分割、搶先下載並恢復——從 HTTP 和 FTP 到 BitTorrent、eD2K、HLS 和 DASH。免費、開源、無廣告。",
@@ -156,7 +158,7 @@ export default {
   privacy: {
     eyebrow: "07 · 預設為私密",
     title: "你的下載任務是<em>你</em>的事。",
-    lede: "沒有帳號，沒有廣告，也不會追蹤你下載的內容。使用分析僅包含兩個匿名計數器——安裝次數和今日活躍次數——而且你可以將它們關閉。其他任何資料都只會在你啟用需要該資料的功能時才離開你的電腦。",
+    lede: "No account, no ads, no tracking of what you download. Usage analytics are two anonymous counters — installed, and active today — and you can switch them off. Anything else leaves your machine only when you sign in or use a feature that needs it.",
     items: [
       { k: "本機優先", v: "任務、歷史記錄和設定都儲存在本地的 SQLite 資料庫中；伺服器則可以使用 PostgreSQL。" },
       { k: "開放原始碼", v: "AGPL-3.0。請仔細閱讀每一行會接觸到你網路的程式碼。" },
@@ -168,8 +170,8 @@ export default {
     rows: [
       { k: "已安裝", note: "一次", sent: true, v: "匿名" },
       { k: "正在下載", note: "每日", sent: true, v: "匿名 · 可停用" },
-      { k: "下載記錄", note: "", sent: false, v: "從不" },
-      { k: "檔案名稱及 URL", note: "", sent: false, v: "僅在啟用雲功能時可用" },
+      { k: "下載記錄", note: "", sent: false, v: "never, except community acceleration records" },
+      { k: "檔案名稱及 URL", note: "", sent: false, v: "only with cloud and acceleration features while signed in, and questions you ask the AI assistant" },
       { k: "BT 採集證據", note: "選擇加入", sent: false, v: "預設關閉，不顯示檔案名稱" },
       { k: "帳號／身分", note: "", sent: false, v: "下載時無需註冊" },
       { k: "AI assistant", note: "only when you ask", sent: true, v: "your question and the task info it reads · nothing if you don't ask" },

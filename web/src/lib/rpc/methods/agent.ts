@@ -41,9 +41,7 @@ import type {
   CloudNotifyTelegramBindStatusDto,
   CloudNotifyTelegramBindStatusParams,
   CloudNotifyTestResult,
-  CommunityFilesDto,
   CommunityLimitsParams,
-  CommunityReportParams,
   CommunitySharingParams,
   CommunityStateDto,
   AgentLoginResult,
@@ -118,6 +116,7 @@ import type {
   LinkDeviceParams,
   LinkDiscoveredPeer,
   LinkDiscoveryParams,
+  LinkInterfaceSetParams,
   LinkStopPairingParams,
   LinkDispatchParams,
   LinkDispatchResult,
@@ -126,6 +125,7 @@ import type {
   LinkPairFinishParams,
   LinkPairFinishResponse,
   LinkRenameParams,
+  LinkNetworkDto,
   LinkPairingCodeDto,
   RemoteCommandManyParams,
   RemoteCommandManyResult,
@@ -280,6 +280,7 @@ const link = (call: RpcCall) => ({
   /** 展示本机配对码并开始广播。 */
   pairingCode: () => call<LinkPairingCodeDto>(METHOD.AGENT_LINK_PAIRING_CODE),
   stopPairing: (params?: LinkStopPairingParams) => call<OkResult>(METHOD.AGENT_LINK_STOP_PAIRING, params),
+  interfaceSet: (params: LinkInterfaceSetParams) => call<LinkNetworkDto>(METHOD.AGENT_LINK_INTERFACE_SET, params),
   discoverySet: (params: LinkDiscoveryParams) =>
     call<OkResult>(METHOD.AGENT_LINK_DISCOVERY_SET, params),
   probe: (params: LinkAddressParams) => call<LinkDiscoveredPeer>(METHOD.AGENT_LINK_PROBE, params),
@@ -443,8 +444,6 @@ const cloudNotify = (call: RpcCall) => ({
 /** 社区加速：仅当 hello 带 `agent.community` 能力时可用。 */
 const community = (call: RpcCall) => ({
   get: () => call<CommunityStateDto>(METHOD.AGENT_COMMUNITY_GET),
-  files: () => call<CommunityFilesDto>(METHOD.AGENT_COMMUNITY_FILES),
-  report: (params: CommunityReportParams) => call<unknown>(METHOD.AGENT_COMMUNITY_REPORT, params),
   refresh: () => call<CommunityStateDto>(METHOD.AGENT_COMMUNITY_REFRESH),
   setSharing: (params: CommunitySharingParams) => call<CommunityStateDto>(METHOD.AGENT_COMMUNITY_SET_SHARING, params),
   setLimits: (params: CommunityLimitsParams) => call<CommunityStateDto>(METHOD.AGENT_COMMUNITY_SET_LIMITS, params),

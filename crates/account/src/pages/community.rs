@@ -9,22 +9,18 @@ use fluxdown_protocol::{
     CommunityStateDto, RpcErrorData, method,
 };
 use fluxdown_ui_components::{
-    ButtonVariant, ControlExt as _, DialogIntent, FluxIcon, card, dialog_footer, dialog_title,
-    loading_button, size_units, tabular_numbers, toast,
+    ButtonVariant, ControlExt as _, DialogIntent, FluxIcon, MenuAlign, card, dialog_footer,
+    dialog_title, loading_button, select_menu, size_units, tabular_numbers, toast,
 };
 use fluxdown_ui_i18n::Translator;
 use fluxdown_ui_theme::active_theme;
 use gpui::{
-    Anchor, App, ClickEvent, Context, Div, Entity, FontWeight, Hsla, InteractiveElement as _,
-    IntoElement, ParentElement, Render, SharedString, StatefulInteractiveElement as _, Styled,
-    Task, Window, div,
+    App, ClickEvent, Context, Div, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    ParentElement, Render, SharedString, StatefulInteractiveElement as _, Styled, Task, Window,
+    div,
 };
 use gpui_component::{
-    Disableable as _, WindowExt as _,
-    button::Button,
-    h_flex,
-    menu::{DropdownMenu as _, PopupMenuItem},
-    switch::Switch,
+    Disableable as _, WindowExt as _, button::Button, h_flex, menu::PopupMenuItem, switch::Switch,
     v_flex,
 };
 
@@ -391,12 +387,7 @@ fn row(cx: &App) -> Div {
         .py(spacing.sm)
 }
 
-fn acceleration_row(
-    translator: &Translator,
-    account: &CommunityAccountDto,
-    disabled: bool,
-    cx: &mut Context<CommunityView>,
-) -> Div {
+fn acceleration_row(translator: &Translator, account: &CommunityAccountDto, cx: &App) -> Div {
     let theme = active_theme(cx);
     let tokens = theme.tokens().clone();
     let (warning, success) = (
@@ -421,7 +412,6 @@ fn acceleration_row(
                 .child(heading(t(translator, "communityAccelTitle"), cx))
                 .child(small(line_text(translator, line), muted, cx))
                 .children(message.map(|message| small(message.into(), warning, cx)))
-                .child(small(t(translator, "communityPrivacy"), muted, cx))
                 .child(
                     h_flex().child(
                         small(t(translator, "communityPrivacyLink"), primary, cx)
@@ -430,18 +420,7 @@ fn acceleration_row(
                             .hover(|style| style.underline())
                             .on_click(|_, _, cx| cx.open_url(PRIVACY_URL)),
                     ),
-                )
-                .children((!disabled).then(|| {
-                    h_flex().child(
-                        small(t(translator, "communityReportLink"), primary, cx)
-                            .id("community-report")
-                            .cursor_pointer()
-                            .hover(|style| style.underline())
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                crate::dialogs::community_report::open(&view.host, window, cx);
-                            })),
-                    )
-                })),
+                ),
         )
         .child(
             small(
@@ -534,6 +513,39 @@ fn limit_picker(
         .map(|bytes| (bytes, label(bytes)))
         .collect();
     let view = cx.weak_entity();
+    let button = Button::new(id)
+        .outline()
+        .control(cx)
+        .label(label(current))
+        .disabled(disabled)
+        .dropdown_caret(true)
+        .w_full();
+    let rows = options.len();
+    let picker = select_menu(
+        id,
+        button,
+        MenuAlign::Start,
+        rows,
+        div().w_full(),
+        cx,
+        move |menu| {
+            options.iter().fold(menu, |menu, (bytes, label)| {
+                let (view, bytes) = (view.clone(), *bytes);
+                menu.item(
+                    PopupMenuItem::new(label.clone())
+                        .checked(bytes == current)
+                        .on_click(move |_, window, cx| {
+                            let Ok(()) = view.update(cx, |view, cx| {
+                                view.set_limit(limit, bytes, window, cx);
+                            }) else {
+                                // 账户页已释放。
+                                return;
+                            };
+                        }),
+                )
+            })
+        },
+    );
     v_flex()
         .flex_1()
         .min_w_0()
@@ -543,32 +555,7 @@ fn limit_picker(
             tokens.colors.muted_foreground,
             cx,
         ))
-        .child(
-            Button::new(id)
-                .outline()
-                .control(cx)
-                .label(label(current))
-                .disabled(disabled)
-                .dropdown_caret(true)
-                .w_full()
-                .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
-                    options.iter().fold(menu, |menu, (bytes, label)| {
-                        let (view, bytes) = (view.clone(), *bytes);
-                        menu.item(
-                            PopupMenuItem::new(label.clone())
-                                .checked(bytes == current)
-                                .on_click(move |_, window, cx| {
-                                    let Ok(()) = view.update(cx, |view, cx| {
-                                        view.set_limit(limit, bytes, window, cx);
-                                    }) else {
-                                        // 账户页已释放。
-                                        return;
-                                    };
-                                }),
-                        )
-                    })
-                }),
-        )
+        .child(picker)
 }
 
 impl Render for CommunityView {
@@ -621,12 +608,9 @@ impl Render for CommunityView {
             .flex_col()
             .child(div().w_full().p(tokens.spacing.md).child(summary));
         if let Some(account) = account {
-            body = body.child(ui::row_divider(cx)).child(acceleration_row(
-                &translator,
-                account,
-                stale,
-                cx,
-            ));
+            body =
+                body.child(ui::row_divider(cx))
+                    .child(acceleration_row(&translator, account, cx));
         }
         if let Some(state) = &self.state {
             body = body
